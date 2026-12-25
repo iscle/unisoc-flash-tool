@@ -45,7 +45,9 @@ DEFS = -D__DA_PAYLOAD__ \
        -DDA_IRAM_END=$(DA_IRAM_END) \
        -DDA_STACK_SIZE=$(DA_STACK_SIZE)
 
-CFLAGS = -march=armv8-a -mgeneral-regs-only \
+# -mstrict-align: boot.S leaves the MMU as the BootROM set it. With the MMU off
+# all data accesses are Device memory, where an unaligned load/store faults.
+CFLAGS = -march=armv8-a -mgeneral-regs-only -mstrict-align \
          -nostdlib -ffreestanding -fno-builtin -fno-common -fno-stack-protector \
          -ffunction-sections -fdata-sections \
          -fno-pic -fno-pie \
