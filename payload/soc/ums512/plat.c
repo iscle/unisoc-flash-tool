@@ -7,13 +7,15 @@
  *   - the ADI bus runs in 15-bit addressing mode (GSSI frame/cmd lengths +
  *     CTRL0 address-mode select),
  *   - the eMMC controller is gated on AP-APB (not AP-AHB),
- *   - the PMIC is an SC2730 (vddemmccore LDO at a different address; no power
- *     write-protect unlock needed for the LDO power-down bit).
+ *   - the eMMC 1x/2x clocks have an extra gate in AON_APB,
+ *   - the PMIC is an SC2730 (LDO and write-protect registers at different
+ *     addresses).
  *
  * The ADI transfer primitives are shared (common/adi.c). All register facts are
  * from the sharkl5pro / SC2730 BSP headers (see soc.h); no BSP code is reused.
  */
 #include "plat.h"
+#include "emmc_regs.h"
 #include "log.h"
 
 /* ------------------------------------------------------------------ ADI */
@@ -34,11 +36,27 @@ void adi_init(void)
 	setbits32(REG_ADI_GSSI_CFG1, ADI_START2LINE);
 
 	/* 15-bit addressing mode: GSSI frame/command lengths + CTRL0 addr-sel. */
-	writel(ADI_GSSI_CFG0_15BIT, REG_ADI_GSSI_CFG0);
+	v = readl(REG_ADI_GSSI_CFG0);
+	v &= ~ADI_GSSI_CFG0_MASK;
+	v |= ADI_GSSI_CFG0_15BIT;
+	writel(v, REG_ADI_GSSI_CFG0);
 	v = readl(REG_ADI_CTRL0);
 	v &= ~(0x3u << REG_ADI_CTRL0_ADDR_SEL_SHIFT);
 	v |= (ADI_ADDR_15BIT << REG_ADI_CTRL0_ADDR_SEL_SHIFT);
 	writel(v, REG_ADI_CTRL0);
+}
+
+/* ADI bus up and PMIC power registers unlocked. usb_phy_init() is the first to
+ * need the PMIC (vddusb33), plat_bringup() the second; do the work only once. */
+static void pmic_open(void)
+{
+	static bool open;
+
+	if (open)
+		return;
+	adi_init();
+	adi_write(ANA_PWR_WR_PROT, PWR_WR_UNLOCK);
+	open = true;
 }
 
 /* -------------------------------------------------------------- bring-up */
@@ -48,19 +66,27 @@ void plat_bringup(void)
 	LOG("plat: bring-up (sharkl5pro, no DRAM)\n");
 
 	/* 1) ADI bus to the PMIC. */
-	adi_init();
+	pmic_open();
 	LOG("plat: adi init done (15-bit)\n");
 
 	/* 2) SC2730 PMIC: power up the eMMC core LDO. Enable = clear the
-	 *    power-down bit; LDO PD bits are not write-protected (unlike DCDC). */
+	 *    power-down bit. */
 	adi_setclr(ANA_LDO_EMMCCORE_PD_REG, 0, BIT_LDO_EMMCCORE_PD);
 	mdelay(10);
 	LOG("plat: vddemmccore enabled (pd_reg=%p)\n",
 	    (void *)ANA_LDO_EMMCCORE_PD_REG);
 
 	/* 3) eMMC clock gate + controller soft reset + 2x source select.
-	 *    sharkl5pro: the eMMC controller is gated on AP-APB. */
+	 *    sharkl5pro: the eMMC controller is gated on AP-APB, its 1x/2x
+	 *    clocks in AON_APB (CGM_CLK_TOP_REG1). */
+	setbits32(REG_AON_APB_CGM_CLK_TOP_REG1,
+		  BIT_CGM_EMMC_1X_EN | BIT_CGM_EMMC_2X_EN);
 	setbits32(REG_AP_APB_EB, BIT_AP_APB_EMMC_EB);
+	/* Stop SDCLK before the module reset so the card sees no clock glitch. */
+	if (EMMC->EMMC_CLK_CTRL & CLK_SD_EN) {
+		EMMC->EMMC_CLK_CTRL &= ~CLK_SD_EN;
+		mdelay(1);
+	}
 	setbits32(REG_AP_APB_RST, BIT_AP_APB_EMMC_SOFT_RST);
 	mdelay(1);
 	clrbits32(REG_AP_APB_RST, BIT_AP_APB_EMMC_SOFT_RST);
@@ -82,23 +108,32 @@ void usb_phy_init(void)
 
 	/* 2) Enable the USB/UTMI clock and the USB analog block. */
 	setbits32(REG_AON_APB_EB1, BIT_OTG_UTMI_EB | BIT_AON_APB_ANA_EB);
+	mdelay(10);
 
-	/* 3) Force VBUS valid so the PHY reports "attached" and pulls up D+ even
+	/* 3) PHY 3.3 V supply on. */
+	pmic_open();
+	adi_setclr(ANA_LDO_USB33_PD_REG, 0, BIT_LDO_USB33_PD);
+
+	/* 4) PHY reference clocks on, isolation off, power switches on (the
+	 *    kernel PHY driver's order). */
+	setbits32(REG_AON_APB_CGM_REG1, BIT_CGM_OTG_REF_EN | BIT_CGM_DPHY_REF_EN);
+	clrbits32(REG_USB20_ISO_SW, BIT_USB20_ISO_SW_EN);
+	clrbits32(REG_USB20_BATTER_PLL, BIT_USB20_PS_PD_L | BIT_USB20_PS_PD_S);
+
+	/* 5) Force VBUS valid so the PHY reports "attached" and pulls up D+ even
 	 *    on a pure download link where VBUS sensing may not be wired. */
 	setbits32(REG_AON_APB_OTG_PHY_TEST, BIT_OTG_VBUS_VALID_PHYREG);
 	setbits32(REG_USB20_UTMI_CTL1, BIT_USB20_VBUSVLDEXT);
 
-	/* 4) 16-bit UTMI datapath on both sides of the AON/ANLG boundary. */
+	/* 6) 16-bit UTMI datapath on both sides of the AON/ANLG boundary. */
 	setbits32(REG_AON_APB_OTG_PHY_CTRL, BIT_UTMI_WIDTH_SEL);
 	setbits32(REG_USB20_UTMI_CTL1, BIT_USB20_DATABUS16_8);
 
-	/* 5) PHY isolation off (defensive; not in the vendor agent). */
-	clrbits32(REG_USB20_ISO_SW, BIT_USB20_ISO_SW_EN);
-
-	/* 6) Pulse the UTMI + PHY soft resets, then release. */
+	/* 7) Pulse the UTMI + PHY soft resets for the 20 ms the kernel PHY driver
+	 *    asks for, then release. */
 	setbits32(REG_AON_APB_RST1,
 		  BIT_OTG_PHY_SOFT_RST | BIT_OTG_UTMI_SOFT_RST);
-	mdelay(5);
+	mdelay(20);
 	clrbits32(REG_AON_APB_RST1,
 		  BIT_OTG_PHY_SOFT_RST | BIT_OTG_UTMI_SOFT_RST);
 

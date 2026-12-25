@@ -22,9 +22,11 @@ static int      s_configured;
 static int      s_rx_armed;
 static uint32_t s_rx_max;
 
-/* 12-byte HW linklist nodes, 8-byte aligned. */
-static uint8_t  s_node_tx[12] __attribute__((aligned(8)));
-static uint8_t  s_node_rx[12] __attribute__((aligned(8)));
+/* HW linklist nodes, 8-byte aligned. 16 bytes on these SoCs (the BSP's 12-byte
+ * "DMA_V0" node is sp7731e only); the fourth word is reserved, zero. */
+#define DMA_NODE_SIZE 16
+static uint8_t  s_node_tx[DMA_NODE_SIZE] __attribute__((aligned(8)));
+static uint8_t  s_node_rx[DMA_NODE_SIZE] __attribute__((aligned(8)));
 
 /* ---- descriptors ---- */
 static uint8_t dev_desc[18] = {
@@ -126,6 +128,11 @@ static void handle_setup(void)
 	for (i = 0; i < 8; i++)
 		s[i] = MUSB_B(MUSB_EP0_FIFO);
 
+	/* INTRTX is read-to-clear and the SETUP packet itself has set the EP0
+	 * bit. Drop it now, before DATAEND is written, so that ep0_wait_tx() waits
+	 * for the status stage: FADDR must not change until that has completed. */
+	(void)MUSB_H(MUSB_INTRTX);
+
 	uint8_t  bmRequestType = s[0];
 	uint8_t  bRequest = s[1];
 	uint8_t  value_l = s[2];
@@ -195,6 +202,7 @@ int usb_init(void)
 	s_rx_armed = 0;
 
 	usb_phy_init();                      /* force HS-ready UTMI PHY (per-SoC) */
+	mdelay(5);                           /* PHY settle, as BSP usb_startup() */
 
 	MUSB_B(MUSB_POWER) = POWER_INIT;     /* HS enable + soft-connect pullup */
 	MUSB_B(MUSB_INTRUSBE) = 0xff;        /* enable all USB interrupts (polled) */
@@ -211,7 +219,7 @@ int usb_configured(void)
 
 static void build_node(uint8_t *node, const void *buf, uint32_t blk_len)
 {
-	memset(node, 0, 12);
+	memset(node, 0, DMA_NODE_SIZE);
 	*(volatile uint32_t *)(node + 0) = (uint32_t)(uintptr_t)buf;
 	*(volatile uint16_t *)(node + 4) = 32;                 /* frag_len */
 	*(volatile uint16_t *)(node + 6) = (uint16_t)blk_len;  /* blk_len  */

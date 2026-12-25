@@ -11,7 +11,7 @@
 
 typedef struct {
 	volatile uint32_t DMA_BLK_COUNT;    /* 0x00 32-bit block count (v4)     */
-	volatile uint32_t DMA_BLK_SIZE;     /* 0x04 block size in bytes         */
+	volatile uint32_t DMA_BLK_SIZE;     /* 0x04 blksz[11:0] sdma-bound[14:12] */
 	volatile uint32_t CMD_ARGUMENT;     /* 0x08 argument                    */
 	volatile uint32_t CMD_TRANSMODE;    /* 0x0C transmode[15:0] cmd[31:16]  */
 	volatile uint32_t RSP0;             /* 0x10 response [31:0]             */
@@ -66,7 +66,12 @@ typedef struct {
 #define HC1_BUSWIDTH_8BIT  BIT(5)
 
 /* HOST_CTL2 */
-#define HC2_ENABLE_64BIT   0x20000000u  /* Host Version 4 + 64-bit addressing */
+#define HC2_ENABLE_64BIT   0x20000000u  /* 64-bit system addressing (bit 29) */
+
+/* DMA_BLK_SIZE: the SDMA engine pauses with INT_DMA at every multiple of
+ * 4 KiB << bound; 7 = 512 KiB (BSP SDHCI_DEFAULT_BOUNDARY_ARG). */
+#define BLKSZ_SDMA_BOUND_512K (7u << 12)
+#define BLKSZ(n)           (BLKSZ_SDMA_BOUND_512K | ((n) & 0xFFFu))
 
 /* EMMC_CLK_CTRL */
 #define CLK_INT_EN         BIT(0)
@@ -93,7 +98,17 @@ typedef struct {
 #define INT_ERR_DATA_TIMEOUT BIT(20)
 #define INT_ERR_DATA_CRC     BIT(21)
 #define INT_ERR_DATA_END     BIT(22)
+#define INT_ERR_ADMA         BIT(25)
 #define INT_ERR_MASK         0xFFFF0000u
+
+/* The status bits the BSP latches (SDHCI_INT_CMD_MASK | SDHCI_INT_DATA_MASK).
+ * The remaining bits, vendor-specific errors included, are never enabled. */
+#define INT_ENABLE_MASK \
+	(INT_CMD_COMPLETE | INT_XFER_COMPLETE | INT_DMA | \
+	 INT_BUF_WR_RDY | INT_BUF_RD_RDY | \
+	 INT_ERR_CMD_TIMEOUT | INT_ERR_CMD_CRC | INT_ERR_CMD_END | \
+	 INT_ERR_CMD_INDEX | INT_ERR_DATA_TIMEOUT | INT_ERR_DATA_CRC | \
+	 INT_ERR_DATA_END | INT_ERR_ADMA)
 
 /* eMMC commands */
 #define MMC_GO_IDLE_STATE          0

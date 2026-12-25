@@ -94,6 +94,9 @@
 #define ANA_PWR_WR_PROT         (ANA_GLB_BASE + 0x02FCu)
 #define PWR_WR_UNLOCK           0x6e7fu    /* value that unlocks power regs */
 
+#define ANA_LDO_USB33_PD_REG    (ANA_GLB_BASE + 0x0124u)  /* vddusb33 (PHY) */
+#define BIT_LDO_USB33_PD        BIT(0)    /* 1 = powered down */
+
 /* ---- USB2 UTMI PHY (sharkle: controls live in the AP-AHB OTG_* block) -- *
  * On sharkle the USB2 PHY test/control/reset registers are memory-mapped in
  * the AP-AHB block (NOT an ANLG_PHY block -- ANLG_PHY_G8 is the MIPI-DSI

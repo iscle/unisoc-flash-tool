@@ -37,6 +37,11 @@ int adi_read(uintptr_t ana_reg)
 	if (cnt == 0)
 		return ERROR;
 
+	/* RD_DATA[30:16] echoes the word address that was read; a mismatch means
+	 * the value belongs to some other access. */
+	if ((val >> 16) != (((uint32_t)ana_reg & 0xFFFFu) >> 2))
+		return ERROR;
+
 	return (int)(val & ADI_RD_VALU_MASK);
 }
 

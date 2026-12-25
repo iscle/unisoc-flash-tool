@@ -103,12 +103,13 @@
  * (32-bit, mask 0x3f) and command length (16-bit, <<6 mask 0x1f); CTRL0[4:3]
  * selects the 15-bit address mode. */
 #define ADI_GSSI_CFG0_15BIT ((0x20u) | (0x10u << 6))
+#define ADI_GSSI_CFG0_MASK  ((0x3fu) | (0x1fu << 6))
 #define REG_ADI_CTRL0_ADDR_SEL_SHIFT   3u
 #define ADI_ADDR_15BIT      0x2u
 
 /* ---- SC2730 PMIC global registers (ADI slave window) ------------------ *
- * ANA_GLB base = ADI slave + 0x1800. The vddemmccore LDO is powered by
- * clearing its power-down bit; no write-protect unlock is needed for LDO PD. */
+ * ANA_GLB base = ADI slave + 0x1800. An LDO is powered by clearing its
+ * power-down bit; the BSP unlocks the power registers first. */
 #define ANA_GLB_BASE            (ADI_SLAVE_BASE + 0x1800u)  /* 0x64221800 */
 
 #define ANA_LDO_EMMCCORE_REG0   (ANA_GLB_BASE + 0x01A0u)    /* 0x642219A0 */
@@ -116,9 +117,17 @@
 #define ANA_LDO_EMMCCORE_PD_REG ANA_LDO_EMMCCORE_REG0
 #define BIT_LDO_EMMCCORE_PD     BIT(0)    /* 1 = powered down; clear to enable */
 
+#define ANA_LDO_USB33_PD_REG    (ANA_GLB_BASE + 0x01E8u)    /* vddusb33 (PHY) */
+#define BIT_LDO_USB33_PD        BIT(0)    /* 1 = powered down */
+
+#define ANA_PWR_WR_PROT         (ANA_GLB_BASE + 0x03D0u)
+#define PWR_WR_UNLOCK           0x6e7fu   /* value that unlocks power regs */
+
 /* ---- USB2 UTMI PHY (qogirl6: ANLG_PHY_G2 USB20 block + AON_APB OTG regs) *
- * usb_phy_init() mirrors the vendor FDL download agent byte-for-byte
- * (u-boot musb-new/qogirl6_usb_phy.c, identical to sharkl5pro_usb_phy.c):
+ * usb_phy_init() is the vendor FDL download-agent bring-up (u-boot
+ * musb-new/qogirl6_usb_phy.c, identical to sharkl5pro_usb_phy.c) plus the
+ * reference clocks, isolation and power switches from the kernel's
+ * phy-sprd-qogirl6.c, which the FDL inherits already set up. In short:
  * enable USB + analog, force VBUS-valid (AON OTG_PHY_TEST + UTMI_CTL1
  * VBUSVLDEXT), select the 16-bit UTMI datapath on both sides of the
  * AON/ANLG boundary, then pulse the UTMI + PHY soft resets. Offsets/bits are
@@ -128,6 +137,11 @@
 #define REG_USB20_UTMI_CTL1     (ANLG_PHY_G2_BASE + 0x04u)  /* 0x64570004 */
 #define BIT_USB20_DATABUS16_8   BIT(28)   /* 1 = 16-bit UTMI (HS) datapath */
 #define BIT_USB20_VBUSVLDEXT    BIT(16)   /* force vbus-valid (ext) in UTMI_CTL1 */
+#define REG_USB20_BATTER_PLL    (ANLG_PHY_G2_BASE + 0x08u)  /* 0x64570008 */
+#define BIT_USB20_PS_PD_S       BIT(4)    /* PHY power switches, 1 = off */
+#define BIT_USB20_PS_PD_L       BIT(3)
+#define REG_USB20_ISO_SW        (ANLG_PHY_G2_BASE + 0x1Cu)  /* 0x6457001C */
+#define BIT_USB20_ISO_SW_EN     BIT(0)
 
 /* AON_APB USB clock enable, VBUS-valid, 16-bit UTMI width, PHY soft resets. */
 #define REG_AON_APB_EB1         (AON_APB_BASE + 0x0004u)    /* 0x64000004 */
@@ -140,5 +154,10 @@
 #define BIT_OTG_VBUS_VALID_PHYREG BIT(24)
 #define REG_AON_APB_OTG_PHY_CTRL (AON_APB_BASE + 0x0208u)   /* 0x64000208 */
 #define BIT_UTMI_WIDTH_SEL      BIT(30)   /* 1 = 16-bit UTMI at AON boundary */
+
+/* PHY reference clock gates (kernel PHY driver, sprd_hsphy_init). */
+#define REG_AON_APB_CGM_REG1    (AON_APB_BASE + 0x0138u)    /* 0x64000138 */
+#define BIT_CGM_OTG_REF_EN      BIT(12)
+#define BIT_CGM_DPHY_REF_EN     BIT(10)
 
 #endif /* __SOC_UMS9230_H__ */

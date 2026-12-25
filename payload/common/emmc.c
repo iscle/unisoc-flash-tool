@@ -108,20 +108,27 @@ static int wait_done(uint32_t done_bit, uint32_t timeout_us)
 	while (timeout_us--) {
 		uint32_t s = EMMC->INT_STA;
 
-		if (s & INT_ERR) {
+		if (s & (INT_ERR | INT_ERR_MASK)) {
 			LOG("emmc: int err sta=%08x\n", s);
 			EMMC->INT_STA = s;      /* W1C */
 			return ERROR;
 		}
-		if (s & INT_DMA) {
-			/* SDMA boundary (not expected for <=8KB chunks): ack by
-			 * re-writing the system address the controller advanced. */
-			EMMC->SYS_ADDR_L = EMMC->SYS_ADDR_L;
-			EMMC->INT_STA = INT_DMA;
-		}
 		if (s & done_bit) {
 			EMMC->INT_STA = done_bit;
 			return SUCCESS;
+		}
+		if (s & INT_DMA) {
+			/* SDMA paused at a buffer boundary. Ack first, then
+			 * re-write the address the controller advanced to: with
+			 * 64-bit addressing it is the write to the HIGH word
+			 * that restarts the engine, so it must come last. */
+			uint32_t lo, hi;
+
+			EMMC->INT_STA = INT_DMA;
+			lo = EMMC->SYS_ADDR_L;
+			hi = EMMC->SYS_ADDR_H;
+			EMMC->SYS_ADDR_L = lo;
+			EMMC->SYS_ADDR_H = hi;
 		}
 		udelay(1);
 	}
@@ -142,7 +149,7 @@ static int emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp, uint32_t tm,
 		dsb();
 		EMMC->SYS_ADDR_L = (uint32_t)(uintptr_t)buf;
 		EMMC->SYS_ADDR_H = 0;           /* iRAM is below 4 GiB */
-		EMMC->DMA_BLK_SIZE = bsize;
+		EMMC->DMA_BLK_SIZE = BLKSZ(bsize);
 		EMMC->DMA_BLK_COUNT = bcnt;
 	}
 
@@ -226,12 +233,8 @@ int emmc_init(void)
 	s_info.block_size = EMMC_BLOCK_SIZE;
 	s_info.rca = 1;
 
-	/* Controller reset, mode select. */
+	/* Same order as the BSP: controller reset, clocks, then mode select. */
 	reset_all();
-	EMMC->HOST_CTL2 |= HC2_ENABLE_64BIT;        /* v4 + 64-bit addressing */
-	EMMC->HOST_CTL1 &= ~HC1_DMA_SEL_MASK;       /* SDMA */
-	EMMC->INT_STA_EN = 0xffffffffu;             /* latch all status bits */
-	EMMC->INT_SIG_EN = 0;                       /* polled, no IRQ line   */
 
 	/* Data timeout counter = max. */
 	EMMC->EMMC_CLK_CTRL =
@@ -245,7 +248,11 @@ int emmc_init(void)
 		return ERROR;
 	}
 	sd_clk(true);
+	EMMC->HOST_CTL2 |= HC2_ENABLE_64BIT;        /* 64-bit addressing     */
+	EMMC->HOST_CTL1 &= ~HC1_DMA_SEL_MASK;       /* SDMA                  */
 	EMMC->HOST_CTL1 &= ~(HC1_BUSWIDTH_4BIT | HC1_BUSWIDTH_8BIT);
+	EMMC->INT_STA_EN = INT_ENABLE_MASK;
+	EMMC->INT_SIG_EN = 0;                       /* polled, no IRQ line   */
 
 	/* CMD0: go idle. */
 	emmc_cmd(MMC_GO_IDLE_STATE, 0, RSP_NONE, 0, false, 0, 0, NULL, TMO_CMD);
@@ -345,9 +352,15 @@ static int rw(uint32_t partition, uint32_t lba, uint32_t count, void *buf,
 	if (select_partition(partition) != SUCCESS)
 		return ERROR;
 
+	/* The BSP checks READY_FOR_DATA before every transfer. */
+	if (wait_card_ready() != SUCCESS) {
+		ret = ERROR;
+		goto out;
+	}
+
 	if (count > 1) {
 		cmd = is_write ? MMC_WRITE_MULTIPLE_BLOCK : MMC_READ_MULTIPLE_BLOCK;
-		tm = TM_DMA_EN | TM_BLK_CNT_EN | TM_MULTIBLK | TM_AUTO_CMD12;
+		tm = TM_DMA_EN | TM_BLK_CNT_EN | TM_MULTIBLK;
 	} else {
 		cmd = is_write ? MMC_WRITE_BLOCK : MMC_READ_SINGLE_BLOCK;
 		tm = TM_DMA_EN;
@@ -358,6 +371,19 @@ static int rw(uint32_t partition, uint32_t lba, uint32_t count, void *buf,
 	ret = emmc_cmd(cmd, lba, RSP_R1, tm, true, EMMC_BLOCK_SIZE, count, buf,
 		       TMO_DATA);
 
+	/* Multi-block transfers are ended with an explicit CMD12, sent even after
+	 * a failed transfer so that the card leaves the data state. The BSP boot
+	 * code never uses the controller's Auto-CMD12. */
+	if (count > 1 &&
+	    emmc_cmd(MMC_STOP_TRANSMISSION, 0, RSP_R1B, 0, false, 0, 0, NULL,
+		     TMO_BUSY) != SUCCESS)
+		ret = ERROR;
+
+	/* Let programming finish before we report a write as done. */
+	if (is_write && wait_card_ready() != SUCCESS)
+		ret = ERROR;
+
+out:
 	/* Always restore USER so the next op has a known partition. */
 	if (partition != EMMC_PART_USER)
 		select_partition(EMMC_PART_USER);

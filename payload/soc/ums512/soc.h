@@ -70,6 +70,11 @@
 #define REG_AP_CLK_EMMC_1X  (AP_CLK_CORE_BASE + 0x0094u)
 #define EMMC_CLK_SRC_384M   0x3u
 
+/* AON gates for the eMMC 1x and 2x clocks. */
+#define REG_AON_APB_CGM_CLK_TOP_REG1 (AON_APB_BASE + 0x013Cu) /* 0x327D013C */
+#define BIT_CGM_EMMC_1X_EN      BIT(8)
+#define BIT_CGM_EMMC_2X_EN      BIT(9)
+
 /* ---- ADI controller (SPI master to the PMIC) -------------------------- *
  * Same register IP/offsets as sharkle; different base, and 15-bit addressing. */
 #define ADI_CTRL_BASE       0x32100000u  /* SPRD_ADI_PHYS (== SPRD_MISC_PHYS) */
@@ -95,12 +100,13 @@
  * frame length (32-bit, mask 0x3f) and command length (16-bit, <<6 mask 0x1f);
  * CTRL0[4:3] selects the 15-bit address mode. */
 #define ADI_GSSI_CFG0_15BIT ((0x20u) | (0x10u << 6))
+#define ADI_GSSI_CFG0_MASK  ((0x3fu) | (0x1fu << 6))
 #define REG_ADI_CTRL0_ADDR_SEL_SHIFT   3u
 #define ADI_ADDR_15BIT      0x2u
 
 /* ---- SC2730 PMIC global registers (ADI slave window) ------------------ *
- * ANA_GLB base = ADI slave + 0x1800. The vddemmccore LDO is powered by
- * clearing its power-down bit; no write-protect unlock is needed for LDO PD. */
+ * ANA_GLB base = ADI slave + 0x1800. An LDO is powered by clearing its
+ * power-down bit; the BSP unlocks the power registers first. */
 #define ANA_GLB_BASE            (ADI_SLAVE_BASE + 0x1800u)  /* 0x32121800 */
 
 #define ANA_LDO_EMMCCORE_REG0   (ANA_GLB_BASE + 0x01A0u)    /* 0x321219A0 */
@@ -108,9 +114,17 @@
 #define ANA_LDO_EMMCCORE_PD_REG ANA_LDO_EMMCCORE_REG0
 #define BIT_LDO_EMMCCORE_PD     BIT(0)    /* 1 = powered down; clear to enable */
 
+#define ANA_LDO_USB33_PD_REG    (ANA_GLB_BASE + 0x01E8u)    /* vddusb33 (PHY) */
+#define BIT_LDO_USB33_PD        BIT(0)    /* 1 = powered down */
+
+#define ANA_PWR_WR_PROT         (ANA_GLB_BASE + 0x03D0u)
+#define PWR_WR_UNLOCK           0x6e7fu   /* value that unlocks power regs */
+
 /* ---- USB2 UTMI PHY (sharkl5pro: ANLG_PHY_G2 USB20 block + AON control) - *
- * usb_phy_init() mirrors the vendor FDL download-agent bring-up (u-boot
- * musb-new/sharkl5pro_usb_phy.c): enable the USB + analog blocks, force
+ * usb_phy_init() is the vendor FDL download-agent bring-up (u-boot
+ * musb-new/sharkl5pro_usb_phy.c) plus the reference clocks, isolation and power
+ * switches from the kernel's phy-sprd-sharkl5.c, which the FDL inherits already
+ * set up. In short: enable the USB + analog blocks, force
  * VBUS-valid (AON OTG_PHY_TEST + UTMI_CTL1 VBUSVLDEXT), select the 16-bit
  * UTMI datapath on both sides of the AON/ANLG boundary, then pulse the
  * UTMI + PHY soft resets. All offsets/bits are from arch-sharkl5pro
@@ -126,6 +140,8 @@
 #define BIT_USB20_PORN          BIT(26)   /* power-on reset (drive high)   */
 #define BIT_USB20_RESET         BIT(25)
 #define BIT_USB20_ISO_SW_EN     BIT(0)    /* in REG_USB20_ISO_SW           */
+#define BIT_USB20_PS_PD_S       BIT(4)    /* in REG_USB20_BATTER_PLL: PHY  */
+#define BIT_USB20_PS_PD_L       BIT(3)    /*   power switches, 1 = off     */
 
 /* USB OTG functional clock mux (exactly what usb_clk_config() writes). */
 #define AON_CLK_CORE_BASE       0x32080200u
@@ -143,5 +159,10 @@
 #define BIT_OTG_VBUS_VALID_PHYREG BIT(24)
 #define REG_AON_APB_OTG_PHY_CTRL (AON_APB_BASE + 0x0208u)   /* 0x327D0208 */
 #define BIT_UTMI_WIDTH_SEL      BIT(30)   /* 1 = 16-bit UTMI at AON boundary */
+
+/* PHY reference clock gates (kernel PHY driver, sprd_hsphy_init). */
+#define REG_AON_APB_CGM_REG1    (AON_APB_BASE + 0x0138u)    /* 0x327D0138 */
+#define BIT_CGM_OTG_REF_EN      BIT(12)
+#define BIT_CGM_DPHY_REF_EN     BIT(10)
 
 #endif /* __SOC_UMS512_H__ */

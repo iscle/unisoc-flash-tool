@@ -45,9 +45,9 @@ the two ends can never drift.
   (load `0x50003000`, ceiling `0x50010000`), identical on both SoCs; the
   downloaded image is ≈ 13 KiB.
 - **High-speed USB, forced.** `usb_init()` calls a per-SoC `usb_phy_init()` that
-  drives the USB2 UTMI PHY into a high-speed-ready state (16-bit UTMI databus,
-  PORN high, RESET deasserted, SUSPENDM driven, isolation off, functional clock
-  selected) before soft-connect, so the MUSB HS chirp succeeds regardless of the
+  drives the USB2 UTMI PHY into a high-speed-ready state (3.3 V supply and
+  reference clocks on, isolation off, power switches on, VBUS-valid forced, the
+  SoC's UTMI width selected, then a PHY soft reset) before soft-connect, so the MUSB HS chirp succeeds regardless of the
   speed the BootROM left. If HS still cannot be negotiated the stack adapts to
   full-speed automatically (inverted `enum_speed`, descriptors patched to 64 B)
   — correctness is never at stake, only throughput.
@@ -111,11 +111,10 @@ bring-up) are transcribed from the vendor BSP's register layouts and
   is carried over from it (T610/T618 iRAM is ≥ 64 KiB in practice);
 - that the BootROM accepts an unsigned payload (else the host `--exec-lr` secure
   path is needed; the UMS512 exec-LR slot is unconfirmed);
-- the USB-PHY `usb_phy_init()` writes — they are the HS-ready *state* the PHY
-  should already hold (the BSP leaves the analog sequence to the BootROM), so
-  they are idempotent; the risky PHY soft-reset toggle is gated off behind
-  `DA_USB_PHY_HARD_RESET` and should only be enabled if a unit will not come up
-  in HS otherwise.
+- the USB-PHY `usb_phy_init()` sequence — it is the vendor download agent's
+  sequence plus the clock/power/isolation steps of the vendor kernel PHY driver.
+  It always soft-resets the PHY, so the host sees the BootROM device drop off
+  the bus and the agent enumerate afresh.
 
 The payload is deliberately resilient: if platform/eMMC bring-up fails, USB
 still comes up and the dispatch loop still runs, so `ping`, `pull-log` and
