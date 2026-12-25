@@ -94,19 +94,33 @@
 #define ANA_PWR_WR_PROT         (ANA_GLB_BASE + 0x02FCu)
 #define PWR_WR_UNLOCK           0x6e7fu    /* value that unlocks power regs */
 
-/* ---- USB2 UTMI PHY (sharkle: ANLG_PHY_G8 block + AON power) ------------ *
- * The BootROM powers/clocks the PHY to download us; usb_phy_init() re-affirms
- * the high-speed-ready state. Bits are from anlg_phy_g8.h / aon_apb.h; the
- * exact power-up *sequencing* is not in any BSP .c (ROM does it), so only the
- * idempotent state writes are used. */
-#define ANLG_PHY_G8_BASE        0x40430000u
-#define REG_USB20_UTMI_CTL1     (ANLG_PHY_G8_BASE + 0x40u)  /* 0x40430040 */
-#define REG_USB20_UTMI_CTL2     (ANLG_PHY_G8_BASE + 0x48u)
-#define BIT_USB20_DATABUS16_8   BIT(28)   /* 1 = 16-bit UTMI (HS) datapath */
-#define BIT_USB20_SUSPENDM      BIT(27)
-#define BIT_USB20_PORN          BIT(26)   /* power-on reset (drive high)   */
-#define BIT_USB20_RESET         BIT(25)
+/* ---- USB2 UTMI PHY (sharkle: controls live in the AP-AHB OTG_* block) -- *
+ * On sharkle the USB2 PHY test/control/reset registers are memory-mapped in
+ * the AP-AHB block (NOT an ANLG_PHY block -- ANLG_PHY_G8 is the MIPI-DSI
+ * D-PHY). usb_phy_init() mirrors the vendor FDL download-agent bring-up
+ * (u-boot drivers/usb/musb-new/sharkle_usb_phy.c): force VBUS-valid, select
+ * the 8-bit UTMI datapath, set the sampler, then pulse the OTG/UTMI/PHY soft
+ * resets. All offsets/bits are from arch-sharkle ap_ahb.h. */
+#define REG_AP_AHB_OTG_PHY_TEST (AP_AHB_BASE + 0x3024u)     /* 0x20E03024 */
+#define REG_AP_AHB_OTG_PHY_CTRL (AP_AHB_BASE + 0x3028u)     /* 0x20E03028 */
+#define REG_AP_AHB_OTG_CTRL0    (AP_AHB_BASE + 0x302Cu)     /* 0x20E0302C */
+#define REG_AP_AHB_OTG_CTRL1    (AP_AHB_BASE + 0x3030u)     /* 0x20E03030 */
 
+/* REG_AP_AHB_OTG_PHY_TEST: force the PHY's VBUS-valid inputs. */
+#define BIT_OTG_VBUS_VALID_PHYREG BIT(24)
+#define BIT_OTG_VBUS_VALID_EXT    BIT(22)
+/* REG_AP_AHB_OTG_PHY_CTRL: UTMI datapath width (clear both = 8-bit). */
+#define BIT_UTMI_WIDTH_SEL        BIT(30)
+#define BIT_USB2_DATABUS16_8      BIT(29)
+/* REG_AP_AHB_OTG_CTRL1: sampler select (vendor sets this bit). */
+#define BIT_OTG_SAMPLER_SEL       BIT(20)
+/* REG_AP_AHB_AHB_RST (= REG_AP_AHB_RST): OTG core / UTMI / PHY soft resets. */
+#define BIT_AP_AHB_OTG_SOFT_RST       BIT(4)
+#define BIT_AP_AHB_OTG_UTMI_SOFT_RST  BIT(5)
+#define BIT_AP_AHB_OTG_PHY_SOFT_RST   BIT(6)
+
+/* AON power / isolation for the PHY (defensive pre-step; the ROM downloaded
+ * us over USB so it is usually already powered -- we only re-affirm it). */
 #define REG_AON_APB_PWR_CTRL    (AON_APB_BASE + 0x0024u)    /* 0x402E0024 */
 #define BIT_USB_PHY_PD_S        BIT(17)
 #define BIT_USB_PHY_PD_L        BIT(16)

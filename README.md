@@ -16,8 +16,9 @@ vendor BSP code is reused.
 |-----|----------|----------|--------|
 | SC9832E | sharkle | SL8541E | drivers transcribed from BSP; **not yet hardware-verified** |
 | UMS512 | sharkl5pro | Tiger T610 / T618 | drivers transcribed from BSP; **not yet hardware-verified** |
+| UMS9230 | qogirl6 | Tiger T606 / T612 / T616 | drivers transcribed from BSP; iRAM load address **unconfirmed** (see `payload/soc/ums9230/soc.mk`); **not yet hardware-verified** |
 
-The two targets share **all** of the payload logic and the entire host tool.
+The targets share **all** of the payload logic and the entire host tool.
 They differ only in a per-SoC register header + bring-up file (`payload/soc/<soc>/`):
 both use the same Mentor MUSB USB device controller, the same SDHCI "v40"
 (r8p0) eMMC controller and the same SC8800X UART — only the base addresses, the
@@ -37,7 +38,7 @@ unisoc-flash-tool/
 │   ├── soc/<soc>/        per-SoC: soc.h (registers), plat.c (bring-up), soc.mk (iRAM map)
 │   ├── config.h          protocol/buffer sizes (pulls soc.h)
 │   ├── linker.lds.in     iRAM link script (preprocessed)
-│   └── Makefile          `make SOC=sc9832e | ums512`
+│   └── Makefile          `make SOC=sc9832e | ums512 | ums9230`
 └── host/                C + libusb host tool (`unisoc-dl`)
 ```
 

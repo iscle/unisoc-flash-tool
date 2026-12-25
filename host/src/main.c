@@ -55,6 +55,11 @@ static const soc_profile_t soc_profiles[] = {
 	/* ums512: iRAM base/geometry match sc9832e; exec-lr slot unconfirmed on
 	 * hardware (only used with --exec-lr, which defaults off). */
 	{ "ums512",  0x50003000u, 0x4f18u },
+	/* ums9230 (qogirl6): iRAM download address UNCONFIRMED from source --
+	 * placeholder in the SharkL6 AON public-SRAM region; must match the
+	 * payload's DA_LOAD_ADDRESS (override with a trailing [addr] to `load`,
+	 * or rebuild both sides). exec-lr slot unknown (only used with --exec-lr). */
+	{ "ums9230", 0x65000000u, 0u },
 };
 #define N_SOC (sizeof(soc_profiles) / sizeof(soc_profiles[0]))
 
@@ -76,7 +81,7 @@ static void usage(void)
 	printf(
 "unisoc-dl - Unisoc/Spreadtrum download-agent host tool\n\n"
 "Usage: unisoc-dl [--soc NAME] [--wait MS] <command> [args]\n\n"
-"  --soc NAME   target SoC: sc9832e (default) | ums512\n"
+"  --soc NAME   target SoC: sc9832e (default) | ums512 | ums9230\n"
 "               (sets the default iRAM load address and exec-lr slot)\n\n"
 "Loader (stage 0, device in BootROM download mode):\n"
 "  load <payload.bin> [addr] [--exec-lr [slot]]   upload payload to iRAM and run it\n\n"

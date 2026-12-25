@@ -65,37 +65,37 @@ void plat_bringup(void)
 
 void usb_phy_init(void)
 {
-	uint32_t v;
+	/* Bring up the sharkle USB2 UTMI PHY exactly as the vendor FDL download
+	 * agent does (u-boot musb-new/sharkle_usb_phy.c), rather than trusting the
+	 * state the BootROM left. The controller is reset here before usb_init()
+	 * writes POWER/soft-connect, so the HS chirp runs from a known PHY state. */
 
-	/* Put the sharkle USB2 UTMI PHY into a high-speed-ready state so the MUSB
-	 * HS chirp succeeds regardless of the speed the BootROM left. Every write
-	 * below is an idempotent *state* write (the value the PHY must hold for
-	 * HS); the ROM has usually set these already since it downloaded us over
-	 * USB, so re-asserting them is safe. The analog power-up *sequence* is not
-	 * in any BSP .c, so we deliberately do NOT toggle the PHY/UTMI soft-resets
-	 * by default (a reset mid-session could drop the ROM's working link). */
-
-	/* 1) OTG/USB controller clock on. */
+	/* Defensive pre-step: OTG clock on, PHY powered, isolation off. (The ROM
+	 * usually did this already since it downloaded us over USB.) */
 	setbits32(REG_AP_AHB_OTG_EB, BIT_AP_AHB_OTG_EB);
-
-	/* 2) PHY powered, isolation off. */
 	clrbits32(REG_AON_APB_PWR_CTRL,
 		  BIT_USB_PHY_PD_S | BIT_USB_PHY_PD_L | BIT_USB20_ISO_SW_EN);
 
-	/* 3) 16-bit UTMI datapath, PORN high, out of reset, not suspended. */
-	v = readl(REG_USB20_UTMI_CTL1);
-	v |= BIT_USB20_DATABUS16_8 | BIT_USB20_PORN | BIT_USB20_SUSPENDM;
-	v &= ~BIT_USB20_RESET;
-	writel(v, REG_USB20_UTMI_CTL1);
+	/* 1) Force VBUS valid so the PHY reports "attached" and pulls up D+ even
+	 *    on a pure download link where VBUS sensing may not be wired. */
+	setbits32(REG_AP_AHB_OTG_PHY_TEST,
+		  BIT_OTG_VBUS_VALID_PHYREG | BIT_OTG_VBUS_VALID_EXT);
 
-#ifdef DA_USB_PHY_HARD_RESET
-	/* Optional, OFF by default: assert+release PHY/UTMI/core soft-resets.
-	 * Sequencing/delays are inferred (no BSP source); enable only if a unit
-	 * will not come up in HS without a full PHY reset. */
-	setbits32(REG_AP_AHB_RST, BIT(6) | BIT(5) | BIT(4));
-	udelay(50);
-	clrbits32(REG_AP_AHB_RST, BIT(6) | BIT(5) | BIT(4));
-	udelay(50);
-#endif
-	LOG("plat: usb phy HS-ready (sharkle)\n");
+	/* 2) 8-bit UTMI datapath (sharkle PHY width: clear WIDTH_SEL + DATABUS16). */
+	clrbits32(REG_AP_AHB_OTG_PHY_CTRL,
+		  BIT_UTMI_WIDTH_SEL | BIT_USB2_DATABUS16_8);
+
+	/* 3) Sampler select. */
+	setbits32(REG_AP_AHB_OTG_CTRL1, BIT_OTG_SAMPLER_SEL);
+
+	/* 4) Pulse the OTG core / UTMI / PHY soft resets, then release. */
+	setbits32(REG_AP_AHB_RST,
+		  BIT_AP_AHB_OTG_SOFT_RST | BIT_AP_AHB_OTG_UTMI_SOFT_RST |
+		  BIT_AP_AHB_OTG_PHY_SOFT_RST);
+	mdelay(5);
+	clrbits32(REG_AP_AHB_RST,
+		  BIT_AP_AHB_OTG_SOFT_RST | BIT_AP_AHB_OTG_UTMI_SOFT_RST |
+		  BIT_AP_AHB_OTG_PHY_SOFT_RST);
+
+	LOG("plat: usb phy HS-ready (sharkle, AP_AHB OTG)\n");
 }

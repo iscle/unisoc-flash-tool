@@ -109,16 +109,19 @@
 #define BIT_LDO_EMMCCORE_PD     BIT(0)    /* 1 = powered down; clear to enable */
 
 /* ---- USB2 UTMI PHY (sharkl5pro: ANLG_PHY_G2 USB20 block + AON control) - *
- * usb_phy_init() re-affirms the high-speed-ready state. The only executing USB
- * bring-up in the BSP is usb_clk_config() (CGM_USB_SEL=2) and the firewall's
- * OTG_UTMI_EB set; the analog power-up sequencing is left to the BootROM, so
- * only idempotent state writes are used here. */
+ * usb_phy_init() mirrors the vendor FDL download-agent bring-up (u-boot
+ * musb-new/sharkl5pro_usb_phy.c): enable the USB + analog blocks, force
+ * VBUS-valid (AON OTG_PHY_TEST + UTMI_CTL1 VBUSVLDEXT), select the 16-bit
+ * UTMI datapath on both sides of the AON/ANLG boundary, then pulse the
+ * UTMI + PHY soft resets. All offsets/bits are from arch-sharkl5pro
+ * anlg_phy_g2.h / aon_apb.h. */
 #define ANLG_PHY_G2_BASE        0x323B0000u
 #define REG_USB20_UTMI_CTL1     (ANLG_PHY_G2_BASE + 0x58u)  /* 0x323B0058 */
 #define REG_USB20_UTMI_CTL2     (ANLG_PHY_G2_BASE + 0x60u)
 #define REG_USB20_BATTER_PLL    (ANLG_PHY_G2_BASE + 0x5Cu)
 #define REG_USB20_ISO_SW        (ANLG_PHY_G2_BASE + 0x70u)  /* 0x323B0070 */
 #define BIT_USB20_DATABUS16_8   BIT(28)   /* 1 = 16-bit UTMI (HS) datapath */
+#define BIT_USB20_VBUSVLDEXT    BIT(16)   /* force vbus-valid (ext) in UTMI_CTL1 */
 #define BIT_USB20_SUSPENDM      BIT(27)
 #define BIT_USB20_PORN          BIT(26)   /* power-on reset (drive high)   */
 #define BIT_USB20_RESET         BIT(25)
@@ -129,9 +132,15 @@
 #define REG_AON_CLK_CORE_CGM_USB_CFG  (AON_CLK_CORE_BASE + 0x0110u) /* 0x32080310 */
 #define CGM_USB_SEL_2           0x2u
 
-/* AON_APB USB clock enable + 16-bit UTMI width select. */
+/* AON_APB USB clock enable, VBUS-valid, 16-bit UTMI width, PHY soft resets. */
 #define REG_AON_APB_EB1         (AON_APB_BASE + 0x0004u)    /* 0x327D0004 */
-#define BIT_OTG_UTMI_EB         BIT(8)
+#define BIT_OTG_UTMI_EB         BIT(8)    /* == BSP BIT_USB_EB (sharkl5pro) */
+#define BIT_AON_APB_ANA_EB      BIT(12)
+#define REG_AON_APB_RST1        (AON_APB_BASE + 0x0010u)    /* 0x327D0010 */
+#define BIT_OTG_PHY_SOFT_RST    BIT(9)
+#define BIT_OTG_UTMI_SOFT_RST   BIT(8)
+#define REG_AON_APB_OTG_PHY_TEST (AON_APB_BASE + 0x0204u)   /* 0x327D0204 */
+#define BIT_OTG_VBUS_VALID_PHYREG BIT(24)
 #define REG_AON_APB_OTG_PHY_CTRL (AON_APB_BASE + 0x0208u)   /* 0x327D0208 */
 #define BIT_UTMI_WIDTH_SEL      BIT(30)   /* 1 = 16-bit UTMI at AON boundary */
 

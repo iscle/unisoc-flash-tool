@@ -72,31 +72,35 @@ void plat_bringup(void)
 
 void usb_phy_init(void)
 {
-	uint32_t v;
-
-	/* Put the sharkl5pro USB2 UTMI PHY into a high-speed-ready state. As on
-	 * sharkle these are idempotent state writes; the analog power-up sequence
-	 * is left to the BootROM. The functional-clock mux write (step 1) and the
-	 * UTMI clock enable (step 2) are the only USB bring-up the BSP itself
-	 * executes (usb_clk_config() + the firewall OTG_UTMI_EB set). */
+	/* Bring up the sharkl5pro USB2 UTMI PHY exactly as the vendor FDL download
+	 * agent does (u-boot musb-new/sharkl5pro_usb_phy.c), rather than trusting
+	 * the state the BootROM left. Runs before usb_init() writes POWER/
+	 * soft-connect, so the HS chirp starts from a known, reset PHY state. */
 
 	/* 1) OTG functional clock: CGM_USB_SEL = 2 (verbatim usb_clk_config). */
 	writel(CGM_USB_SEL_2, REG_AON_CLK_CORE_CGM_USB_CFG);
 
-	/* 2) UTMI clock enable. */
-	setbits32(REG_AON_APB_EB1, BIT_OTG_UTMI_EB);
+	/* 2) Enable the USB/UTMI clock and the USB analog block. */
+	setbits32(REG_AON_APB_EB1, BIT_OTG_UTMI_EB | BIT_AON_APB_ANA_EB);
 
-	/* 3) 16-bit UTMI width at the AON/controller boundary. */
+	/* 3) Force VBUS valid so the PHY reports "attached" and pulls up D+ even
+	 *    on a pure download link where VBUS sensing may not be wired. */
+	setbits32(REG_AON_APB_OTG_PHY_TEST, BIT_OTG_VBUS_VALID_PHYREG);
+	setbits32(REG_USB20_UTMI_CTL1, BIT_USB20_VBUSVLDEXT);
+
+	/* 4) 16-bit UTMI datapath on both sides of the AON/ANLG boundary. */
 	setbits32(REG_AON_APB_OTG_PHY_CTRL, BIT_UTMI_WIDTH_SEL);
+	setbits32(REG_USB20_UTMI_CTL1, BIT_USB20_DATABUS16_8);
 
-	/* 4) PHY isolation off. */
+	/* 5) PHY isolation off (defensive; not in the vendor agent). */
 	clrbits32(REG_USB20_ISO_SW, BIT_USB20_ISO_SW_EN);
 
-	/* 5) 16-bit UTMI datapath, PORN high, out of reset, not suspended. */
-	v = readl(REG_USB20_UTMI_CTL1);
-	v |= BIT_USB20_DATABUS16_8 | BIT_USB20_PORN | BIT_USB20_SUSPENDM;
-	v &= ~BIT_USB20_RESET;
-	writel(v, REG_USB20_UTMI_CTL1);
+	/* 6) Pulse the UTMI + PHY soft resets, then release. */
+	setbits32(REG_AON_APB_RST1,
+		  BIT_OTG_PHY_SOFT_RST | BIT_OTG_UTMI_SOFT_RST);
+	mdelay(5);
+	clrbits32(REG_AON_APB_RST1,
+		  BIT_OTG_PHY_SOFT_RST | BIT_OTG_UTMI_SOFT_RST);
 
 	LOG("plat: usb phy HS-ready (sharkl5pro)\n");
 }

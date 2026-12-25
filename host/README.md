@@ -1,7 +1,7 @@
 # unisoc-dl — host tool
 
 C + libusb-1.0 host tool for the Unisoc/Spreadtrum download agent. Works with
-every SoC the payload supports (`--soc sc9832e | ums512`); the transport,
+every SoC the payload supports (`--soc sc9832e | ums512 | ums9230`); the transport,
 loader and protocol are SoC-independent, so `--soc` only sets the default iRAM
 load address and the BootROM exec-LR slot. It speaks **two** protocols:
 
@@ -29,7 +29,7 @@ Produces `./unisoc-dl`.
 
 ```
 unisoc-dl [--soc NAME] [--wait MS] <command> [args]
-          --soc sc9832e (default) | ums512
+          --soc sc9832e (default) | ums512 | ums9230
 
 Loader (device in BootROM download mode, 1782:4d00):
   load <payload.bin> [addr] [--exec-lr [slot]]   upload to iRAM and run
