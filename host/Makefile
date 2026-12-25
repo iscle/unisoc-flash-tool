@@ -6,7 +6,7 @@ PKGCONF ?= pkg-config
 
 BIN      = unisoc-dl
 BUILD    = build
-SRC      = src/usb_transport.c src/bsl.c src/daclient.c src/gpt.c src/main.c
+SRC      = src/usb_transport.c src/bsl.c src/daclient.c src/gpt.c src/sparse.c src/main.c
 OBJ      = $(patsubst src/%.c,$(BUILD)/%.o,$(SRC))
 
 # Shared wire-protocol + CRC headers (the contract shared with the payload).

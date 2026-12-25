@@ -12,6 +12,7 @@
 #include "bsl.h"
 #include "daclient.h"
 #include "gpt.h"
+#include "sparse.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -238,28 +239,19 @@ static int cmd_read(da_ctx *c, int argc, char **argv)
 
 static int cmd_write(da_ctx *c, int argc, char **argv)
 {
-	uint8_t part; uint32_t lba, bs, count;
+	uint8_t part; uint32_t lba;
 	if (argc < 3) { fprintf(stderr, "write: <part> <lba> <file>\n"); return 2; }
 	if (parse_part(argv[0], &part) || parse_u32(argv[1], &lba)) {
 		fprintf(stderr, "write: bad args\n"); return 2;
 	}
-	bs = c->block_size ? c->block_size : 512;
 
 	FILE *f = fopen(argv[2], "rb");
 	if (!f) { fprintf(stderr, "write: %s: %s\n", argv[2], strerror(errno)); return 1; }
-	fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-	if (sz <= 0) { fclose(f); fprintf(stderr, "write: empty file\n"); return 1; }
-	count = (uint32_t)((sz + bs - 1) / bs);
 
-	uint8_t *buf = calloc(count, bs);
-	if (!buf) { fclose(f); return 1; }
-	if (fread(buf, 1, sz, f) != (size_t)sz) { fclose(f); free(buf); return 1; }
+	/* Streams, and auto-expands an Android sparse image. No partition-size
+	 * bound here (raw target at an explicit lba). */
+	int rc = flash_image(c, f, part, lba, 0, part_names[part]);
 	fclose(f);
-
-	printf("write: %s (%ld bytes -> %u blocks) to %s lba %u\n",
-	       argv[2], sz, count, part_names[part], lba);
-	int rc = da_write(c, part, lba, count, buf);
-	free(buf);
 	if (rc != DA_OK) { fprintf(stderr, "write: failed (%d)\n", rc); return 1; }
 	printf("write: ok\n");
 	return 0;
@@ -308,32 +300,20 @@ static int cmd_dump(da_ctx *c, int argc, char **argv)
 
 static int cmd_flash(da_ctx *c, int argc, char **argv)
 {
-	gpt_t g; uint64_t first, count; uint32_t bs, blocks;
+	gpt_t g; uint64_t first, count;
 	if (argc < 2) { fprintf(stderr, "flash: <name> <file>\n"); return 2; }
 	if (gpt_load(c, &g) != DA_OK) return 1;
 	if (gpt_find(&g, argv[0], &first, &count) != 0) {
 		fprintf(stderr, "flash: no partition named '%s'\n", argv[0]); return 1;
 	}
-	bs = c->block_size ? c->block_size : 512;
 
 	FILE *f = fopen(argv[1], "rb");
 	if (!f) { fprintf(stderr, "flash: %s: %s\n", argv[1], strerror(errno)); return 1; }
-	fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-	blocks = (uint32_t)((sz + bs - 1) / bs);
-	if (blocks > count) {
-		fprintf(stderr, "flash: image (%u blocks) exceeds partition '%s' (%llu blocks)\n",
-			blocks, argv[0], (unsigned long long)count);
-		fclose(f); return 1;
-	}
-	uint8_t *buf = calloc(blocks, bs);
-	if (!buf) { fclose(f); return 1; }
-	if (fread(buf, 1, sz, f) != (size_t)sz) { fclose(f); free(buf); return 1; }
-	fclose(f);
 
-	printf("flash: %s (%ld bytes -> %u blocks) to %s lba %llu\n",
-	       argv[1], sz, blocks, argv[0], (unsigned long long)first);
-	int rc = da_write(c, 0, (uint32_t)first, blocks, buf);
-	free(buf);
+	/* Streams to the partition and auto-expands an Android sparse image;
+	 * `count` bounds the write to the partition size. */
+	int rc = flash_image(c, f, 0, first, count, argv[0]);
+	fclose(f);
 	if (rc != DA_OK) { fprintf(stderr, "flash: failed (%d)\n", rc); return 1; }
 	printf("flash: ok\n");
 	return 0;
