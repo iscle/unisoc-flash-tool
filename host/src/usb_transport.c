@@ -58,7 +58,11 @@ static int claim(struct usb_dev *d)
 {
 	int rc, tries;
 
-	for (tries = 0; tries < 10; tries++) {
+	/* A freshly enumerated BootROM device races with udev/ModemManager and
+	 * returns LIBUSB_ERROR_OTHER on the first config/interface requests;
+	 * retrying settles it. Both SET_CONFIGURATION and SET_INTERFACE must
+	 * actually reach the device to arm the vendor bulk endpoints. */
+	for (tries = 0; tries < 20; tries++) {
 		rc = libusb_set_configuration(d->h, 1);
 		if (rc == 0 || rc == LIBUSB_ERROR_BUSY)
 			break;
@@ -73,13 +77,29 @@ static int claim(struct usb_dev *d)
 		return -1;
 	}
 
-	rc = libusb_claim_interface(d->h, d->iface);
+	for (tries = 0; tries < 20; tries++) {
+		rc = libusb_claim_interface(d->h, d->iface);
+		if (rc == 0)
+			break;
+		usleep(100000);
+	}
 	if (rc != 0) {
 		fprintf(stderr, "usb: claim_interface(%d): %s\n", d->iface,
 			libusb_error_name(rc));
 		return -1;
 	}
-	libusb_set_interface_alt_setting(d->h, d->iface, 0);
+
+	for (tries = 0; tries < 20; tries++) {
+		rc = libusb_set_interface_alt_setting(d->h, d->iface, 0);
+		if (rc == 0)
+			break;
+		usleep(100000);
+	}
+
+	/* Best-effort CDC SET_CONTROL_LINE_STATE (DTR). The SC9832E BootROM NAKs
+	 * it, but issuing it matches the verified bring-up sequence and is needed
+	 * on some units; ignore the result. */
+	libusb_control_transfer(d->h, 0x21, 34, 0x601, 0, NULL, 0, 500);
 	return 0;
 }
 

@@ -15,19 +15,33 @@
 #define SOC_NAME "sc9832e"
 
 /* ---- iRAM layout (fallbacks; the Makefile -D from soc.mk wins) --------- *
- * iRAM window: 0x5000_0000 .. 0x5001_0000 (64 KiB). The BootROM keeps scratch
- * and the saved-LR slot (exec_lr target 0x4f18) in the low part while it hands
- * control over, so we load above it at 0x5000_3000 (matching the stock
- * FDL1_STACK reserve of 0x3000). Usable window 0x5000_3000..0x5001_0000 = 52 KiB.
- * NOTE: the iRAM top is the one value to confirm on real hardware. */
+ * HARDWARE-VERIFIED. The on-chip iRAM is LOW-based here: the BootROM downloads
+ * and executes the first stage at 0x5000 (the stock FDL1 base in the firmware
+ * XML; the saved-LR exec slot is at 0x4f18, just below). 0x5000_0000 is NOT
+ * RAM -- it is the CryptoCell secure peripheral (CRYPTOCELL_SECURE_BASE) and
+ * reading it faults the CPU; an earlier guess that iRAM lived at 0x5000_3000
+ * was wrong and the payload never ran there. The stock 38.5 KB FDL1 proves at
+ * least 0x5000..0xE664 is usable; the top is conservatively 0x10000. */
 #ifndef DA_LOAD_ADDRESS
-#define DA_LOAD_ADDRESS     0x50003000u
+#define DA_LOAD_ADDRESS     0x5000u
 #endif
 #ifndef DA_IRAM_END
-#define DA_IRAM_END         0x50010000u
+#define DA_IRAM_END         0x10000u
 #endif
 #ifndef DA_STACK_SIZE
 #define DA_STACK_SIZE       0x2000u      /* 8 KiB */
+#endif
+
+/* ---- Protocol / DMA buffer sizes (SoC-specific override) -------------- *
+ * iRAM here is tight, so override config.h's larger ideal defaults with sizes
+ * that keep the whole payload inside the proven 0x5000..0xE664 window. 2 KiB =
+ * 4 eMMC blocks per chunk. USB2-HS framing is the real throughput limit; a
+ * bigger chunk is a future optimization once the true iRAM top is probed. */
+#ifndef DA_MAX_CHUNK
+#define DA_MAX_CHUNK        0x800u       /* 2 KiB = 4 eMMC blocks */
+#endif
+#ifndef DA_MAX_FRAME
+#define DA_MAX_FRAME        0x840u       /* header + da_io_t + chunk + CRC32 */
 #endif
 
 /* ---- Controller bases (consumed by the shared drivers) ---------------- */

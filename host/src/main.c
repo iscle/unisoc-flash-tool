@@ -52,7 +52,7 @@ typedef struct {
 } soc_profile_t;
 
 static const soc_profile_t soc_profiles[] = {
-	{ "sc9832e", 0x50003000u, 0x4f18u },
+	{ "sc9832e", 0x00005000u, 0x4f18u },   /* HW-verified: iRAM is low-based */
 	/* ums512: iRAM base/geometry match sc9832e; exec-lr slot unconfirmed on
 	 * hardware (only used with --exec-lr, which defaults off). */
 	{ "ums512",  0x50003000u, 0x4f18u },
@@ -85,7 +85,9 @@ static void usage(void)
 "  --soc NAME   target SoC: sc9832e (default) | ums512 | ums9230\n"
 "               (sets the default iRAM load address and exec-lr slot)\n\n"
 "Loader (stage 0, device in BootROM download mode):\n"
-"  load <payload.bin> [addr] [--exec-lr [slot]]   upload payload to iRAM and run it\n\n"
+"  load <payload.bin> [addr] [--exec-lr [slot]]   upload payload to iRAM and run it\n"
+"  stage <payload.bin> [addr]        upload to iRAM but do NOT run (debug)\n"
+"  peek <addr> <len> [-o file]       read device memory (BSL_CMD_READ_FLASH, debug)\n\n"
 "Agent (stage 1, payload running):\n"
 "  info                              HELLO: chip/eMMC info, max chunk\n"
 "  ping                              liveness check\n"
@@ -184,6 +186,94 @@ static int cmd_load(int argc, char **argv, unsigned wait_ms)
 
 	if (rc != 0) { fprintf(stderr, "load: failed\n"); return 1; }
 	printf("load: payload executing\n");
+	return 0;
+}
+
+/* Debug (stage 0): upload a payload to iRAM WITHOUT executing it, so the bytes
+ * can be read back with `peek` to confirm the BootROM actually honoured the
+ * target address. */
+static int cmd_stage(int argc, char **argv, unsigned wait_ms)
+{
+	uint32_t addr = g_soc->iram_load;
+	const char *file = NULL;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		if (!file) file = argv[i];
+		else parse_u32(argv[i], &addr);
+	}
+	if (!file) { fprintf(stderr, "stage: need <payload.bin>\n"); return 2; }
+
+	FILE *f = fopen(file, "rb");
+	if (!f) { fprintf(stderr, "stage: %s: %s\n", file, strerror(errno)); return 1; }
+	fseek(f, 0, SEEK_END);
+	long sz = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (sz <= 0) { fprintf(stderr, "stage: empty file\n"); fclose(f); return 1; }
+	uint8_t *blob = malloc(sz);
+	if (fread(blob, 1, sz, f) != (size_t)sz) { fclose(f); free(blob); return 1; }
+	fclose(f);
+
+	usb_dev_t *d = usb_open(wait_ms);
+	if (!d) { free(blob); return 1; }
+	printf("stage: %s (%ld bytes) -> iRAM 0x%08x (no exec)\n", file, sz, addr);
+	int rc = bsl_stage(d, addr, blob, sz, 528);
+	usb_close(d);
+	free(blob);
+	if (rc != 0) { fprintf(stderr, "stage: failed\n"); return 1; }
+	printf("stage: ok (read back with: peek 0x%08x <len>)\n", addr);
+	return 0;
+}
+
+/* Debug (stage 0): read device memory via BSL_CMD_READ_FLASH and hexdump it
+ * (or -o to a file). Lets us check what the BootROM has at an iRAM address. */
+static int cmd_peek(int argc, char **argv, unsigned wait_ms)
+{
+	uint32_t addr, len;
+	const char *ofile = NULL;
+	int i;
+
+	if (argc < 2 || parse_u32(argv[0], &addr) || parse_u32(argv[1], &len)) {
+		fprintf(stderr, "peek: <addr> <len> [-o file]\n"); return 2;
+	}
+	for (i = 2; i < argc; i++)
+		if (!strcmp(argv[i], "-o") && i + 1 < argc) ofile = argv[++i];
+	if (len == 0 || len > (16u << 20)) { fprintf(stderr, "peek: bad len\n"); return 2; }
+
+	uint8_t *buf = calloc(1, len);
+	if (!buf) return 1;
+	usb_dev_t *d = usb_open(wait_ms);
+	if (!d) { free(buf); return 1; }
+	int got = bsl_read_mem(d, addr, buf, len);
+	usb_close(d);
+	if (got < 0) {
+		fprintf(stderr, "peek: read failed (BootROM may not support READ_FLASH)\n");
+		free(buf); return 1;
+	}
+
+	if (ofile) {
+		FILE *o = fopen(ofile, "wb");
+		if (!o) { free(buf); return 1; }
+		fwrite(buf, 1, got, o); fclose(o);
+		printf("peek: %d bytes @0x%08x -> %s\n", got, addr, ofile);
+	} else {
+		int off;
+		printf("peek: %d bytes @0x%08x\n", got, addr);
+		for (off = 0; off < got; off += 16) {
+			int j, n = got - off < 16 ? got - off : 16;
+			printf("%08x  ", addr + off);
+			for (j = 0; j < 16; j++) {
+				if (j < n) printf("%02x ", buf[off + j]);
+				else printf("   ");
+				if (j == 7) printf(" ");
+			}
+			printf(" |");
+			for (j = 0; j < n; j++)
+				putchar(buf[off + j] >= 0x20 && buf[off + j] < 0x7f ? buf[off + j] : '.');
+			printf("|\n");
+		}
+	}
+	free(buf);
 	return 0;
 }
 
@@ -415,6 +505,12 @@ int main(int argc, char **argv)
 
 	if (!strcmp(cmd, "load"))
 		return cmd_load(rest, ra, wait_ms);
+
+	if (!strcmp(cmd, "stage"))
+		return cmd_stage(rest, ra, wait_ms);
+
+	if (!strcmp(cmd, "peek"))
+		return cmd_peek(rest, ra, wait_ms);
 
 	if (!strcmp(cmd, "autoload")) {
 		/* load then run an agent command after `--` */

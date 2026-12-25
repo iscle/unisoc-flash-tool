@@ -112,6 +112,119 @@ static void be32(uint8_t *p, uint32_t v)
 	p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
 }
 
+/* Receive one framed reply, returning its type and copying up to `maxlen`
+ * payload bytes (the data between the 4-byte header and the trailing CRC16). */
+static int bsl_recv(usb_dev_t *d, uint8_t *payload, int maxlen, int *outlen)
+{
+	uint8_t raw[4096], pkt[4096];
+	int n, i, o = 0, in = 0, len;
+
+	n = usb_bulk_in(d, raw, sizeof(raw), BSL_TIMEOUT);
+	if (n <= 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		uint8_t b = raw[i];
+		if (b == HDLC_FLAG) {
+			if (!in) { in = 1; continue; }
+			break;
+		}
+		if (!in)
+			continue;
+		if (b == HDLC_ESCAPE) {
+			if (++i >= n) break;
+			pkt[o++] = raw[i] ^ 0x20;
+		} else {
+			pkt[o++] = b;
+		}
+		if (o >= (int)sizeof(pkt)) break;
+	}
+	if (o < 4)
+		return -1;
+	len = (pkt[2] << 8) | pkt[3];        /* declared payload length */
+	if (len > o - 4) len = o - 4;         /* clamp to what we actually got */
+	if (outlen) *outlen = len;
+	if (payload && len > 0) {
+		if (len > maxlen) len = maxlen;
+		memcpy(payload, pkt + 4, len);
+	}
+	return (pkt[0] << 8) | pkt[1];
+}
+
+/* Stage-0 handshake: autobaud 0x7e -> VER, then CONNECT. */
+static int bsl_hello_connect(usb_dev_t *d)
+{
+	uint8_t hello = HDLC_FLAG;
+	int rep;
+
+	usb_bulk_out(d, &hello, 1, BSL_TIMEOUT);
+	rep = bsl_recv_type(d);
+	if (rep != BSL_REP_VER)
+		fprintf(stderr, "bsl: hello reply 0x%02x (expected VER) - continuing\n", rep);
+	return bsl_cmd(d, BSL_CMD_CONNECT, NULL, 0);
+}
+
+/* Upload a blob to iRAM but do NOT execute it (debug: stage only). */
+int bsl_stage(usb_dev_t *d, uint32_t addr, const uint8_t *blob, size_t size,
+	      unsigned chunk)
+{
+	uint8_t arg[8];
+	size_t off;
+
+	if (chunk == 0 || chunk > 0xf000)
+		chunk = 528;
+	if (bsl_hello_connect(d) != 0)
+		return -1;
+	be32(arg, addr);
+	be32(arg + 4, (uint32_t)size);
+	if (bsl_cmd(d, BSL_CMD_START_DATA, arg, 8) != 0)
+		return -1;
+	for (off = 0; off < size; off += chunk) {
+		size_t n = size - off;
+		if (n > chunk) n = chunk;
+		if (bsl_cmd(d, BSL_CMD_MIDST_DATA, blob + off, (int)n) != 0)
+			return -1;
+	}
+	if (bsl_cmd(d, BSL_CMD_END_DATA, NULL, 0) != 0)
+		return -1;
+	return 0;
+}
+
+/* Read `len` bytes of device memory at `addr` via BSL_CMD_READ_FLASH (debug).
+ * Returns bytes read (>=0), or -1 if the first exchange fails/unsupported. */
+int bsl_read_mem(usb_dev_t *d, uint32_t addr, uint8_t *out, uint32_t len)
+{
+	uint32_t off = 0;
+
+	if (bsl_hello_connect(d) != 0)
+		return -1;
+	while (off < len) {
+		uint8_t arg[12], buf[2048];
+		uint32_t n = len - off;
+		int type, rlen = 0;
+
+		if (n > 1024) n = 1024;
+		be32(arg, addr + off);
+		be32(arg + 4, n);
+		be32(arg + 8, 0);
+		if (bsl_send(d, BSL_CMD_READ_FLASH, arg, 12) != 0)
+			return off ? (int)off : -1;
+		type = bsl_recv(d, buf, sizeof(buf), &rlen);
+		if (type != BSL_REP_READ_FLASH) {
+			fprintf(stderr, "bsl: read_mem @0x%08x -> reply 0x%02x (expected 0x93)\n",
+				addr + off, type);
+			return off ? (int)off : -1;
+		}
+		if (rlen <= 0)
+			break;
+		if ((uint32_t)rlen > n) rlen = n;
+		memcpy(out + off, buf, rlen);
+		off += rlen;
+		if ((uint32_t)rlen < n)
+			break;
+	}
+	return (int)off;
+}
+
 #ifdef BSL_TESTHOOK
 int bsl_test_frame(uint8_t *out, int type, const uint8_t *data, int len)
 {

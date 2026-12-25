@@ -149,8 +149,11 @@ static int emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp, uint32_t tm,
 		dsb();
 		EMMC->SYS_ADDR_L = (uint32_t)(uintptr_t)buf;
 		EMMC->SYS_ADDR_H = 0;           /* iRAM is below 4 GiB */
-		EMMC->DMA_BLK_SIZE = BLKSZ(bsize);
+		/* Match the BSP chipram SPL exactly: 32-bit block count at 0x00,
+		 * and the legacy 16-bit block count mirrored into BLK_SIZE[31:16]
+		 * with the SDMA buffer boundary field cleared to 0 (4 KiB). */
 		EMMC->DMA_BLK_COUNT = bcnt;
+		EMMC->DMA_BLK_SIZE = (bcnt << 16) | (bsize & 0xFFFu);
 	}
 
 	EMMC->CMD_ARGUMENT = arg;

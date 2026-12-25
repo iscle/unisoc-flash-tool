@@ -29,7 +29,12 @@
 
 static uint8_t rxbuf[DA_MAX_FRAME]  __attribute__((aligned(8)));
 static uint8_t txbuf[DA_MAX_FRAME]  __attribute__((aligned(8)));
-static uint8_t dmabuf[DA_MAX_CHUNK] __attribute__((aligned(64)));
+/* 4 KiB-aligned: the SDHCI SDMA engine on this controller only transfers when
+ * the system address is aligned to the SDMA buffer boundary (4 KiB). An
+ * unaligned buffer silently transfers nothing (address counter never advances,
+ * no error). EXT_CSD worked only because its stack buffer happened to land on a
+ * 4 KiB boundary. */
+static uint8_t dmabuf[DA_MAX_CHUNK] __attribute__((aligned(4096)));
 
 void proto_init(void)
 {
@@ -179,7 +184,7 @@ static void do_read_reg(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	da_rreg_resp_t resp;
 
 	if (plen < sizeof(*r)) { send_nak(seq, DA_OP_READ_REG, DA_NAK_BAD_LENGTH); return; }
-	resp.value = readl(r->addr);
+	resp.value = readl_safe(r->addr);
 	send_resp(seq, DA_OP_READ_REG, DA_FLAG_RESP | DA_FLAG_LAST, &resp, sizeof(resp));
 }
 

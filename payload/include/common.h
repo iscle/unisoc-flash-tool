@@ -9,6 +9,16 @@
 #define REG32(a) (*(volatile uint32_t *)(uintptr_t)(a))
 
 static inline uint32_t readl(uintptr_t a)          { return REG32(a); }
+
+/* Fault-tolerant 32-bit read: if the access aborts (unmapped/secure address),
+ * the boot.S sync handler skips the faulting load and this returns the
+ * preset sentinel instead of wedging the device. For debug probing only. */
+static inline uint32_t readl_safe(uintptr_t a)
+{
+	uint32_t v = 0xDEADFACEu;
+	__asm__ volatile("ldr %w0, [%1]" : "+r"(v) : "r"(a) : "memory");
+	return v;
+}
 static inline void     writel(uint32_t v, uintptr_t a) { REG32(a) = v; }
 static inline uint8_t  readb(uintptr_t a)          { return REG8(a); }
 static inline void     writeb(uint8_t v, uintptr_t a)  { REG8(a) = v; }

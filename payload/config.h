@@ -21,13 +21,19 @@
  * framed message; it is reported to the host in HELLO. 8 KiB = 16 eMMC blocks;
  * two of them give ping-pong double buffering. This is far above what USB2-HS
  * needs to stay saturated. */
+#ifndef DA_MAX_CHUNK
 #define DA_MAX_CHUNK        0x2000u      /* 8 KiB = 16 eMMC blocks */
+#endif
 
 /* Largest whole frame on the wire: header + da_io_t(12) + MAX_CHUNK + CRC32,
  * rounded up for alignment. Sizes the rx/tx assembly buffers. */
+#ifndef DA_MAX_FRAME
 #define DA_MAX_FRAME        8256u
+#endif
 
 /* iRAM log ring buffer size (power of two). */
+#ifndef DA_LOG_SIZE
 #define DA_LOG_SIZE         0x1000u      /* 4 KiB */
+#endif
 
 #endif /* __DA_CONFIG_H__ */

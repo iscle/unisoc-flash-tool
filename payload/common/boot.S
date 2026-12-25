@@ -84,13 +84,72 @@ halt:
 	b	halt
 
 /*
- * Minimal exception vectors. We never expect to take an exception; if one
- * occurs we land in a tight spin so the failure is observable (hung device
- * rather than silent corruption) and the host times out and recovers.
+ * Exception vectors. A synchronous exception taken at the current EL on SP_ELx
+ * (vector index 4, e.g. a data abort from probing an unmapped/secure address
+ * via read-reg) is RECOVERABLE: the handler advances ELR past the faulting
+ * instruction and returns, so a bad MMIO read yields a sentinel instead of
+ * wedging the device (which would force a power-cycle). All other exceptions
+ * still spin so genuine faults stay observable.
  */
 	.balign 2048
 vectors:
-	.rept 16
-	.balign 128
+	.balign 128		/* 0x000 CurEL SP0  Sync  */
 	b	.
-	.endr
+	.balign 128		/* 0x080 CurEL SP0  IRQ   */
+	b	.
+	.balign 128		/* 0x100 CurEL SP0  FIQ   */
+	b	.
+	.balign 128		/* 0x180 CurEL SP0  SError*/
+	b	.
+	.balign 128		/* 0x200 CurEL SPx  Sync  */
+	b	sync_spx_recover
+	.balign 128		/* 0x280 CurEL SPx  IRQ   */
+	b	.
+	.balign 128		/* 0x300 CurEL SPx  FIQ   */
+	b	.
+	.balign 128		/* 0x380 CurEL SPx  SError*/
+	b	.
+	.balign 128		/* 0x400 LowerEL A64 Sync */
+	b	.
+	.balign 128		/* 0x480 LowerEL A64 IRQ  */
+	b	.
+	.balign 128		/* 0x500 LowerEL A64 FIQ  */
+	b	.
+	.balign 128		/* 0x580 LowerEL A64 SError*/
+	b	.
+	.balign 128		/* 0x600 LowerEL A32 Sync */
+	b	.
+	.balign 128		/* 0x680 LowerEL A32 IRQ  */
+	b	.
+	.balign 128		/* 0x700 LowerEL A32 FIQ  */
+	b	.
+	.balign 128		/* 0x780 LowerEL A32 SError*/
+	b	.
+
+/*
+ * Skip the faulting (always 4-byte) instruction and return. EL-agnostic:
+ * selects the right ELR_ELx by reading CurrentEL. Clobbers x9/x10, saved on
+ * SP_ELx (valid here).
+ */
+sync_spx_recover:
+	stp	x9, x10, [sp, #-16]!
+	mrs	x9, CurrentEL
+	lsr	x9, x9, #2
+	and	x9, x9, #3
+	cmp	x9, #3
+	b.eq	1f
+	cmp	x9, #2
+	b.eq	2f
+	mrs	x10, ELR_EL1
+	add	x10, x10, #4
+	msr	ELR_EL1, x10
+	b	3f
+1:	mrs	x10, ELR_EL3
+	add	x10, x10, #4
+	msr	ELR_EL3, x10
+	b	3f
+2:	mrs	x10, ELR_EL2
+	add	x10, x10, #4
+	msr	ELR_EL2, x10
+3:	ldp	x9, x10, [sp], #16
+	eret
