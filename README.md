@@ -1,100 +1,64 @@
-# SC9832E / SL8541E eMMC Download Agent
+# unisoc-flash-tool
 
-A from-scratch bare-metal download-agent (DA) payload for the Unisoc/Spreadtrum
-**SC9832E (SharkLE)** / marketed **SL8541E**, plus a from-scratch host tool. The
-payload runs from on-chip iRAM (no DRAM) and exposes direct raw eMMC
-read/write/erase, partition access and a self-log over USB, for installing a
-user-built OS onto the device. Implements
-`sc9832e-emmc-loader-DESIGN-standalone.md`.
+A from-scratch, bare-metal **download agent** for Unisoc/Spreadtrum SoCs, plus a
+from-scratch **host tool** to drive it. The agent runs entirely from on-chip
+iRAM (no DRAM), is injected through the stock Spreadtrum BootROM **BSL loader**,
+and then exposes direct raw **eMMC** read/write/erase, GPT partition access, a
+self-log and MMIO peek/poke over USB — enough to install a self-built OS onto a
+device without the vendor tools.
+
+Everything here is written from scratch from the SoCs' register layouts; no
+vendor BSP code is reused.
+
+## Supported SoCs
+
+| SoC | Codename | Marketed | Status |
+|-----|----------|----------|--------|
+| SC9832E | sharkle | SL8541E | drivers transcribed from BSP; **not yet hardware-verified** |
+| UMS512 | sharkl5pro | Tiger T610 / T618 | drivers transcribed from BSP; **not yet hardware-verified** |
+
+The two targets share **all** of the payload logic and the entire host tool.
+They differ only in a per-SoC register header + bring-up file (`payload/soc/<soc>/`):
+both use the same Mentor MUSB USB device controller, the same SDHCI "v40"
+(r8p0) eMMC controller and the same SC8800X UART — only the base addresses, the
+PMIC (SC2721 vs SC2730), the eMMC clock-gate location (AP-AHB vs AP-APB) and the
+ADI bus mode differ.
+
+## Layout
 
 ```
-da/
-├── config.h            iRAM layout, buffer sizes, hardware bases
-├── linker.lds.in       iRAM link script (preprocessed by the Makefile)
-├── Makefile            builds the payload (links with ld directly)
-├── include/            types, io/util, log, plat, emmc, usb, proto
-│   ├── da_proto.h       SHARED wire protocol (also used by the host tool)
-│   └── da_crc.h         SHARED CRC-16/CRC-32 (also used by the host tool)
-├── src/
-│   ├── boot.S           EL-agnostic AArch64 entry, iRAM stack, BSS clear
-│   ├── plat.c           ADI + SC2721 PMIC eMMC LDO + eMMC clocks (no DRAM)
-│   ├── log.c            iRAM ring-buffer log
-│   ├── emmc.c           SDHCI-v40 / SDMA driver (read/write/erase/partition)
-│   ├── usb.c            MUSB HS bulk device + Spreadtrum DMA linklist
-│   ├── proto.c          framing, CRC, recovery state machine, dispatch
-│   └── main.c           bring-up + dispatch loop
-└── host/               C + libusb host tool (see host/README.md)
+unisoc-flash-tool/
+├── protocol/            the wire contract shared by payload AND host
+│   ├── da_proto.h        framed protocol (magic/seq/opcode/len/CRCs)
+│   └── da_crc.h          CRC-16 (header) + CRC-32 (payload)
+├── payload/             the bare-metal download agent (AArch64)
+│   ├── common/           SoC-independent: boot, usb, emmc, uart, adi, proto, log, main
+│   ├── include/          shared headers
+│   ├── soc/<soc>/        per-SoC: soc.h (registers), plat.c (bring-up), soc.mk (iRAM map)
+│   ├── config.h          protocol/buffer sizes (pulls soc.h)
+│   ├── linker.lds.in     iRAM link script (preprocessed)
+│   └── Makefile          `make SOC=sc9832e | ums512`
+└── host/                C + libusb host tool (`unisoc-dl`)
 ```
 
-## What it does (design highlights)
-
-- **No DRAM.** The payload never initialises or uses LPDDR. Everything lives in
-  the 64 KiB iRAM window; the tool is USB-bound (~40 MB/s, USB2-HS) and eMMC
-  SDMA keeps the pipe fed. Current footprint ≈ 48.6 KiB of the 52 KiB usable
-  iRAM budget (load address `0x50003000`).
-- **EL-agnostic boot.** `boot.S` reads `CurrentEL` and sets up VBAR/FP/counter
-  for EL3/EL2/EL1; the stack stays in iRAM (never the stock DDR stack).
-- **Always recoverable without reset.** Every command is stateless and
-  absolutely addressed (`{partition, lba, count}`). Any malformed / truncated /
-  bad-CRC / unexpected frame flushes the OUT endpoint, emits a typed NAK and
-  returns to idle. All receive waits are timeout-bounded; a MAGIC rescan
-  re-aligns a desynced byte stream.
-- **Self-logging.** A 4 KiB iRAM ring captures every init step and error; fetch
-  it any time (even after a failure) with `pull-log` (DUMP_LOG).
-- **Framed wire protocol** (`da_proto.h`): magic + version + seq + opcode +
-  flags + length + header-CRC16 + payload + payload-CRC32. One framed message =
-  one USB bulk transfer. GPT / partition-name resolution lives host-side over
-  raw block I/O, keeping the device minimal.
-
-## Building the payload
-
-Needs an AArch64 cross toolchain (`aarch64-linux-gnu-` or `aarch64-none-elf-`).
-On Fedora: `dnf install gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu`.
+## Quick start
 
 ```bash
-make                         # -> build/da.bin (load 0x50003000)
-make DA_LOAD_ADDRESS=0x...   # override the iRAM load address
-make clean
+# 1. build the payload for your SoC
+cd payload && make SOC=ums512            # or SOC=sc9832e (default)
+
+# 2. build the host tool
+cd ../host && make                       # -> ./unisoc-dl
+
+# 3. put the device in BootROM USB download mode (enumerates as 1782:4d00), then:
+./unisoc-dl --soc ums512 autoload ../payload/build/ums512/da.bin -- info
 ```
 
-The Makefile compiles with gcc but **links with `ld` directly** (no C runtime /
-collect2), which is the robust pattern for a freestanding image.
+See `payload/README.md` and `host/README.md` for details, the protocol, and the
+list of what is verified in software vs. what must be confirmed on hardware.
 
-> The load address `0x50003000` is the design's best estimate (above the
-> BootROM's low-iRAM scratch). It is the one value the **BootROM compatibility
-> check** must confirm on a real unit (see the standalone design, step 0); pass
-> `DA_LOAD_ADDRESS=` if it differs.
+## A serial console
 
-## Running
-
-1. Put the device in BootROM USB download mode (it enumerates as `1782:4d00`).
-2. `host/sc9832e-dl load build/da.bin` — uploads the payload into iRAM via the
-   stock BSL loader handshake and executes it.
-3. `host/sc9832e-dl info|gpt|read|write|flash|dump|erase|pull-log|...` — talk to
-   the running agent with the custom protocol.
-
-Or in one shot: `host/sc9832e-dl autoload build/da.bin -- info`.
-
-## Protocol opcodes
-
-`HELLO READ WRITE ERASE DUMP_LOG PING RESYNC READ_REG WRITE_REG RESET`
-(see `include/da_proto.h`). READ/WRITE/ERASE operate on ≤ `DA_MAX_CHUNK`
-(8 KiB = 16 blocks) per frame; the host splits larger transfers.
-
-## Status / what is verified here vs. on hardware
-
-Built clean (`-Wall -Wextra -Werror`) for AArch64. The protocol engine was
-verified by a **host-side loopback** of the real `src/proto.c` against mock
-USB/eMMC/log (HELLO/READ/WRITE byte-exact; NAK on bad CRC/opcode/oversize), and
-the host↔device wire format by shared-header CRC/struct round-trips and a BSL
-framing round-trip.
-
-The register-level drivers (MUSB, SDHCI-v40/SDMA, ADI/PMIC/clock bring-up) are
-transcribed from the vendor BSP's register layouts and init sequences and
-**cannot be validated without the target hardware**. Known points to confirm on
-the unit, carried from the design: the exact iRAM load address, that the
-BootROM loads an unsigned payload (else the `--exec-lr` secure path is needed),
-and the eMMC/USB behaviour under real DMA. The payload is deliberately resilient
-here: if platform/eMMC bring-up fails, USB still comes up and the dispatch loop
-still runs so `ping`, `pull-log` and `read-reg`/`write-reg` are available for
-bring-up debugging.
+The agent mirrors its iRAM log to **UART1 at 115200 8N1** (the SC8800X serial
+block), so a serial terminal shows a live console of bring-up and every command
+in addition to the USB `pull-log` snapshot.

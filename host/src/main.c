@@ -1,5 +1,5 @@
 /*
- * sc9832e-dl: host tool for the SC9832E / SL8541E download agent.
+ * unisoc-dl: host tool for the Unisoc/Spreadtrum download agent.
  *
  * Two stacked protocols (design §6):
  *   stage 0  the stock Spreadtrum BSL loader handshake, to upload + exec our
@@ -39,11 +39,45 @@ static int parse_u32(const char *s, uint32_t *out)
 	return 0;
 }
 
+/* ---- per-SoC loader profile ----------------------------------------------
+ * The custom protocol and the BSL handshake (VID/PID 0x1782/0x4d00) are the
+ * same across SoCs; only the iRAM load address the payload is linked at and the
+ * BootROM saved-LR slot used by the (optional) --exec-lr workaround differ.
+ * Select with `--soc <name>`; default is the first entry. */
+typedef struct {
+	const char *name;
+	uint32_t    iram_load;      /* must match the payload's DA_LOAD_ADDRESS */
+	uint32_t    exec_lr_slot;   /* BootROM saved-LR slot for --exec-lr      */
+} soc_profile_t;
+
+static const soc_profile_t soc_profiles[] = {
+	{ "sc9832e", 0x50003000u, 0x4f18u },
+	/* ums512: iRAM base/geometry match sc9832e; exec-lr slot unconfirmed on
+	 * hardware (only used with --exec-lr, which defaults off). */
+	{ "ums512",  0x50003000u, 0x4f18u },
+};
+#define N_SOC (sizeof(soc_profiles) / sizeof(soc_profiles[0]))
+
+static const soc_profile_t *g_soc = &soc_profiles[0];
+
+static int set_soc(const char *name)
+{
+	size_t i;
+	for (i = 0; i < N_SOC; i++)
+		if (strcasecmp(name, soc_profiles[i].name) == 0) {
+			g_soc = &soc_profiles[i];
+			return 0;
+		}
+	return -1;
+}
+
 static void usage(void)
 {
 	printf(
-"sc9832e-dl - SC9832E/SL8541E download-agent host tool\n\n"
-"Usage: sc9832e-dl [--wait MS] <command> [args]\n\n"
+"unisoc-dl - Unisoc/Spreadtrum download-agent host tool\n\n"
+"Usage: unisoc-dl [--soc NAME] [--wait MS] <command> [args]\n\n"
+"  --soc NAME   target SoC: sc9832e (default) | ums512\n"
+"               (sets the default iRAM load address and exec-lr slot)\n\n"
 "Loader (stage 0, device in BootROM download mode):\n"
 "  load <payload.bin> [addr] [--exec-lr [slot]]   upload payload to iRAM and run it\n\n"
 "Agent (stage 1, payload running):\n"
@@ -103,14 +137,14 @@ static void print_hello(const da_hello_t *hi)
 
 static int cmd_load(int argc, char **argv, unsigned wait_ms)
 {
-	uint32_t addr = 0x50003000, lr = 0;
+	uint32_t addr = g_soc->iram_load, lr = 0;
 	const char *file = NULL;
 	int use_lr = 0, i;
 
 	for (i = 0; i < argc; i++) {
 		if (strcmp(argv[i], "--exec-lr") == 0) {
 			use_lr = 1;
-			lr = 0x4f18;
+			lr = g_soc->exec_lr_slot;
 			if (i + 1 < argc && argv[i + 1][0] != '-') {
 				uint32_t v;
 				if (parse_u32(argv[++i], &v) == 0) lr = v;
@@ -376,6 +410,12 @@ int main(int argc, char **argv)
 	while (i < argc && strncmp(argv[i], "--", 2) == 0) {
 		if (!strcmp(argv[i], "--wait") && i + 1 < argc) {
 			wait_ms = (unsigned)atoi(argv[++i]); i++;
+		} else if (!strcmp(argv[i], "--soc") && i + 1 < argc) {
+			if (set_soc(argv[i + 1]) != 0) {
+				fprintf(stderr, "unknown --soc '%s'\n", argv[i + 1]);
+				return 2;
+			}
+			i += 2;
 		} else if (!strcmp(argv[i], "--help")) {
 			usage(); return 0;
 		} else break;

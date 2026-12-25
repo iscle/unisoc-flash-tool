@@ -6,13 +6,15 @@
  * The controller presents the vendor interface (VID 0x1782 / PID 0x4D00) so
  * the host tool binds the same way it binds the stock loader.
  *
- * The USB PHY/clock are already powered by the BootROM before we run (it used
- * USB to download us), so no PHY reset or clock enable is needed here.
+ * The BootROM powers the USB PHY/clock to download us, but the speed it leaves
+ * the PHY in is not guaranteed; usb_init() calls usb_phy_init() (per-SoC) to
+ * force a high-speed-ready UTMI PHY so the MUSB HS chirp succeeds.
  */
 #include "usb.h"
 #include "usb_regs.h"
 #include "common.h"
 #include "log.h"
+#include "plat.h"       /* usb_phy_init() */
 
 /* enum_speed semantics match the BSP: 0 = High-Speed, 1 = Full-Speed. */
 static int      s_fs;          /* 0 = HS (512), 1 = FS (64) */
@@ -191,6 +193,8 @@ int usb_init(void)
 	s_fs = 0;
 	s_configured = 0;
 	s_rx_armed = 0;
+
+	usb_phy_init();                      /* force HS-ready UTMI PHY (per-SoC) */
 
 	MUSB_B(MUSB_POWER) = POWER_INIT;     /* HS enable + soft-connect pullup */
 	MUSB_B(MUSB_INTRUSBE) = 0xff;        /* enable all USB interrupts (polled) */

@@ -1,0 +1,116 @@
+/*
+ * SoC register facts for the SC9832E / SL8541E (codename "sharkle", SharkLE).
+ *
+ * Every address/bit here is a register *fact* taken from the SC9832E + SC2721
+ * BSP headers (arch-sharkle chip_sharkle, and the SC2721 power headers). The
+ * names and groupings are our own; no BSP code is reused. This header is
+ * selected by the build (SOC=sc9832e) and is the ONLY file that differs from
+ * the ums512 target for the shared usb/emmc/uart drivers.
+ */
+#ifndef __SOC_SC9832E_H__
+#define __SOC_SC9832E_H__
+
+#include "common.h"
+
+/* ---- iRAM layout (fallbacks; the Makefile -D from soc.mk wins) --------- *
+ * iRAM window: 0x5000_0000 .. 0x5001_0000 (64 KiB). The BootROM keeps scratch
+ * and the saved-LR slot (exec_lr target 0x4f18) in the low part while it hands
+ * control over, so we load above it at 0x5000_3000 (matching the stock
+ * FDL1_STACK reserve of 0x3000). Usable window 0x5000_3000..0x5001_0000 = 52 KiB.
+ * NOTE: the iRAM top is the one value to confirm on real hardware. */
+#ifndef DA_LOAD_ADDRESS
+#define DA_LOAD_ADDRESS     0x50003000u
+#endif
+#ifndef DA_IRAM_END
+#define DA_IRAM_END         0x50010000u
+#endif
+#ifndef DA_STACK_SIZE
+#define DA_STACK_SIZE       0x2000u      /* 8 KiB */
+#endif
+
+/* ---- Controller bases (consumed by the shared drivers) ---------------- */
+#define USB_BASE_ADDR       0x20200000u  /* SPRD_USB_OTG_PHYS (Mentor MUSB) */
+#define EMMC_BASE_ADDR      0x20600000u  /* SPRD_EMMC_PHYS (SDHCI v40)      */
+
+/* ---- UART1 console (SC8800X serial IP; shared uart.c uses these) ------- */
+#define UART_BASE_ADDR      0x70100000u  /* SPRD_UART1_PHYS (ARM_UART1_BASE) */
+#define UART_APB_EB_REG     0x71300000u  /* REG_AP_APB_APB_EB (AP_APB base)  */
+#define UART_APB_EB_BIT     BIT(14)      /* BIT_AP_APB_UART1_EB              */
+#define UART_SRC_CLK_HZ     26000000u    /* ARM_APB_CLK feeding the divisor  */
+
+/* ---- Platform controller bases (used by plat.c bring-up) -------------- */
+#define AON_APB_BASE        0x402E0000u
+#define AP_AHB_BASE         0x20E00000u
+#define AP_APB_BASE         0x71300000u
+#define AP_CLK_CORE_BASE    0x21500000u
+
+/* AON_APB enable/reset for the ADI (SPI-to-PMIC) controller */
+#define REG_AON_APB_EB0     (AON_APB_BASE + 0x0000u)
+#define REG_AON_APB_RST0    (AON_APB_BASE + 0x0008u)
+#define BIT_ADI_EB          BIT(16)
+#define BIT_ADI_SOFT_RST    BIT(17)
+
+/* AP-AHB gate + soft reset for the eMMC controller (SharkLE: eMMC is on AHB) */
+#define REG_AP_AHB_EB       (AP_AHB_BASE + 0x0000u)
+#define REG_AP_AHB_RST      (AP_AHB_BASE + 0x0004u)
+#define BIT_AP_AHB_EMMC_EB        BIT(11)
+#define BIT_AP_AHB_EMMC_SOFT_RST  BIT(14)
+
+/* AP clock-core: eMMC 2x clock source select (0x3 = twpll_384m) */
+#define REG_AP_CLK_EMMC_2X  (AP_CLK_CORE_BASE + 0x0090u)
+#define REG_AP_CLK_EMMC_1X  (AP_CLK_CORE_BASE + 0x0094u)
+#define EMMC_CLK_SRC_384M   0x3u
+
+/* ---- ADI controller (SPI master to the PMIC) -------------------------- */
+#define ADI_CTRL_BASE       0x40380000u  /* SPRD_ADI_PHYS  */
+#define ADI_SLAVE_BASE      0x40388000u  /* SPRD_ADISLAVE_PHYS */
+#define ADI_SLAVE_SIZE      (0x8000u + 0x1000u)
+
+#define REG_ADI_CTRL0       (ADI_CTRL_BASE + 0x04u)
+#define REG_ADI_CHNL_PRIL   (ADI_CTRL_BASE + 0x08u)
+#define REG_ADI_CHNL_PRIH   (ADI_CTRL_BASE + 0x0Cu)
+#define REG_ADI_RD_CMD      (ADI_CTRL_BASE + 0x28u)
+#define REG_ADI_RD_DATA     (ADI_CTRL_BASE + 0x2Cu)
+#define REG_ADI_FIFO_STS    (ADI_CTRL_BASE + 0x30u)
+#define REG_ADI_GSSI_CFG0   (ADI_CTRL_BASE + 0x20u)
+#define REG_ADI_GSSI_CFG1   (ADI_CTRL_BASE + 0x24u)
+
+#define ADI_RD_BUSY         BIT(31)       /* RD_DATA[31] set while read busy */
+#define ADI_RD_VALU_MASK    0xFFFFu
+#define ADI_FIFO_FULL       BIT(11)
+#define ADI_FIFO_EMPTY      BIT(10)
+#define ADI_START2LINE      BIT(31)       /* GSSI_CFG1: 2-line mode */
+
+/* ---- SC2721 PMIC global registers (ADI slave window) ------------------ */
+#define ANA_GLB_BASE        (ADI_SLAVE_BASE + 0x0C00u)  /* 0x40388C00 */
+
+#define ANA_LDO_EMMCCORE_REG0   (ANA_GLB_BASE + 0x00E4u)
+#define ANA_LDO_EMMCCORE_PD_REG (ANA_GLB_BASE + 0x00E8u)
+#define ANA_LDO_EMMCCORE_REG1   (ANA_GLB_BASE + 0x00ECu)
+#define BIT_LDO_EMMCCORE_PD     BIT(0)    /* 1 = powered down; clear to enable */
+
+#define ANA_PWR_WR_PROT         (ANA_GLB_BASE + 0x02FCu)
+#define PWR_WR_UNLOCK           0x6e7fu    /* value that unlocks power regs */
+
+/* ---- USB2 UTMI PHY (sharkle: ANLG_PHY_G8 block + AON power) ------------ *
+ * The BootROM powers/clocks the PHY to download us; usb_phy_init() re-affirms
+ * the high-speed-ready state. Bits are from anlg_phy_g8.h / aon_apb.h; the
+ * exact power-up *sequencing* is not in any BSP .c (ROM does it), so only the
+ * idempotent state writes are used. */
+#define ANLG_PHY_G8_BASE        0x40430000u
+#define REG_USB20_UTMI_CTL1     (ANLG_PHY_G8_BASE + 0x40u)  /* 0x40430040 */
+#define REG_USB20_UTMI_CTL2     (ANLG_PHY_G8_BASE + 0x48u)
+#define BIT_USB20_DATABUS16_8   BIT(28)   /* 1 = 16-bit UTMI (HS) datapath */
+#define BIT_USB20_SUSPENDM      BIT(27)
+#define BIT_USB20_PORN          BIT(26)   /* power-on reset (drive high)   */
+#define BIT_USB20_RESET         BIT(25)
+
+#define REG_AON_APB_PWR_CTRL    (AON_APB_BASE + 0x0024u)    /* 0x402E0024 */
+#define BIT_USB_PHY_PD_S        BIT(17)
+#define BIT_USB_PHY_PD_L        BIT(16)
+#define BIT_USB20_ISO_SW_EN     BIT(7)
+
+#define REG_AP_AHB_OTG_EB       REG_AP_AHB_EB              /* OTG clk in AHB_EB */
+#define BIT_AP_AHB_OTG_EB       BIT(4)
+
+#endif /* __SOC_SC9832E_H__ */

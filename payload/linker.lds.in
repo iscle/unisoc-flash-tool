@@ -1,4 +1,4 @@
-/* Linker script template for the SC9832E download-agent payload.
+/* Linker script template for the download-agent payload (SoC-selected).
  * Preprocessed by the Makefile, which supplies DA_LOAD_ADDRESS, DA_IRAM_END
  * and DA_STACK_SIZE as plain numbers (single source of truth: the Makefile).
  * The payload is linked for and runs entirely from on-chip iRAM. */

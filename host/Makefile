@@ -1,15 +1,16 @@
-# Host tool for the SC9832E / SL8541E download agent (C + libusb-1.0).
+# Host tool for the Unisoc download agent (C + libusb-1.0).
+# Works with every SoC the payload supports; pick one with `--soc <name>`.
 
 CC      ?= cc
 PKGCONF ?= pkg-config
 
-BIN      = sc9832e-dl
+BIN      = unisoc-dl
 BUILD    = build
 SRC      = src/usb_transport.c src/bsl.c src/daclient.c src/gpt.c src/main.c
 OBJ      = $(patsubst src/%.c,$(BUILD)/%.o,$(SRC))
 
-# Shared wire-protocol + CRC headers live in the payload tree.
-SHARED_INC = ../include
+# Shared wire-protocol + CRC headers (the contract shared with the payload).
+SHARED_INC = ../protocol
 
 CFLAGS  ?= -O2 -g
 CFLAGS  += -std=gnu11 -Wall -Wextra -Iinclude -I$(SHARED_INC) \

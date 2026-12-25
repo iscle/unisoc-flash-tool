@@ -1,11 +1,24 @@
-# Makefile for the SC9832E / SL8541E download-agent payload (bare-metal AArch64)
+# Makefile for the Unisoc download-agent payload (bare-metal AArch64).
 #
-# Build:   make                         (load address 0x50003000)
-#          make DA_LOAD_ADDRESS=0x...    (override iRAM load address)
-#          make clean
+# Multi-SoC: select the target with SOC=<name> (default sc9832e). Each SoC
+# supplies soc/<SOC>/soc.h (register facts + iRAM layout), soc/<SOC>/soc.mk
+# (the iRAM numbers, single source of truth) and soc/<SOC>/plat.c (bring-up).
+# Everything else (common/*.c, include/*.h) is shared across SoCs.
+#
+# Build:   make                         (SOC=sc9832e)
+#          make SOC=ums512
+#          make SOC=ums512 DA_LOAD_ADDRESS=0x...   (override iRAM load address)
+#          make clean            (current SOC)   /   make clean-all
 #
 # Needs an AArch64 bare-metal / Linux-gnu cross toolchain on PATH. We link with
 # ld directly (not the gcc driver) so no C runtime/collect2 is involved.
+
+SOC ?= sc9832e
+
+ifeq ($(wildcard soc/$(SOC)/soc.mk),)
+$(error Unknown SOC '$(SOC)'. Available: $(notdir $(patsubst %/,%,$(dir $(wildcard soc/*/soc.mk)))))
+endif
+include soc/$(SOC)/soc.mk
 
 CROSS_COMPILE ?= aarch64-linux-gnu-
 CC      = $(CROSS_COMPILE)gcc
@@ -14,21 +27,18 @@ OBJCOPY = $(CROSS_COMPILE)objcopy
 OBJDUMP = $(CROSS_COMPILE)objdump
 SIZE    = $(CROSS_COMPILE)size
 
-# iRAM layout (single source of truth; mirrored into config.h via -D below).
-DA_LOAD_ADDRESS ?= 0x50003000
-DA_IRAM_END     ?= 0x50010000
-DA_STACK_SIZE   ?= 0x2000
+INC_DIR     = include
+PROTO_DIR   = ../protocol
+SOC_DIR     = soc/$(SOC)
+BUILD_DIR   = build/$(SOC)
 
-SRC_DIR   = src
-INC_DIR   = include
-BUILD_DIR = build
-
-ASM_SRCS = $(SRC_DIR)/boot.S
-C_SRCS   = $(SRC_DIR)/main.c $(SRC_DIR)/log.c $(SRC_DIR)/plat.c \
-           $(SRC_DIR)/emmc.c $(SRC_DIR)/usb.c $(SRC_DIR)/proto.c
+ASM_SRCS = common/boot.S
+C_SRCS   = common/main.c common/log.c common/uart.c \
+           common/emmc.c common/usb.c common/proto.c common/adi.c \
+           $(SOC_DIR)/plat.c
 
 OBJS = $(BUILD_DIR)/boot.o \
-       $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
+       $(patsubst %.c,$(BUILD_DIR)/%.o,$(notdir $(C_SRCS)))
 
 DEFS = -D__DA_PAYLOAD__ \
        -DDA_LOAD_ADDRESS=$(DA_LOAD_ADDRESS) \
@@ -40,7 +50,7 @@ CFLAGS = -march=armv8-a -mgeneral-regs-only \
          -ffunction-sections -fdata-sections \
          -fno-pic -fno-pie \
          -Os -std=gnu11 -Wall -Wextra -Werror \
-         -I$(INC_DIR) -I. $(DEFS)
+         -I$(INC_DIR) -I$(SOC_DIR) -I$(PROTO_DIR) -I. $(DEFS)
 
 ASFLAGS = $(CFLAGS)
 
@@ -50,7 +60,9 @@ LDFLAGS  = -T $(LDSCRIPT) --gc-sections -Map=$(BUILD_DIR)/da.map -static --no-dy
 ELF = $(BUILD_DIR)/da.elf
 BIN = $(BUILD_DIR)/da.bin
 
-.PHONY: all clean size disasm
+VPATH = common:$(SOC_DIR)
+
+.PHONY: all clean clean-all size disasm
 all: $(BIN)
 
 $(BUILD_DIR):
@@ -60,20 +72,20 @@ $(BUILD_DIR):
 $(LDSCRIPT): linker.lds.in | $(BUILD_DIR)
 	$(CC) -E -P -x c $(DEFS) linker.lds.in -o $@
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: %.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/boot.o: $(SRC_DIR)/boot.S | $(BUILD_DIR)
+$(BUILD_DIR)/boot.o: common/boot.S | $(BUILD_DIR)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
 $(ELF): $(OBJS) $(LDSCRIPT)
 	$(LD) $(LDFLAGS) $(OBJS) -o $@
-	@echo "---- size ----"
+	@echo "---- size (SOC=$(SOC)) ----"
 	@$(SIZE) $@
 
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
-	@echo "---- payload ----"
+	@echo "---- payload (SOC=$(SOC)) ----"
 	@ls -l $@
 
 size: $(ELF)
@@ -84,3 +96,6 @@ disasm: $(ELF)
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+clean-all:
+	rm -rf build

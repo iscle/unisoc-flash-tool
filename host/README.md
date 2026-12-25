@@ -1,7 +1,9 @@
-# sc9832e-dl — host tool
+# unisoc-dl — host tool
 
-C + libusb-1.0 host tool for the SC9832E / SL8541E download agent. It speaks
-**two** protocols:
+C + libusb-1.0 host tool for the Unisoc/Spreadtrum download agent. Works with
+every SoC the payload supports (`--soc sc9832e | ums512`); the transport,
+loader and protocol are SoC-independent, so `--soc` only sets the default iRAM
+load address and the BootROM exec-LR slot. It speaks **two** protocols:
 
 - **stage 0** — the stock Spreadtrum/Unisoc **BSL loader** handshake, to upload
   our payload into iRAM and execute it (`load`). HDLC-ish framing (0x7e/0x7d),
@@ -13,7 +15,7 @@ C + libusb-1.0 host tool for the SC9832E / SL8541E download agent. It speaks
 The transport, loader and protocol client are cleanly separated
 (`usb_transport.c`, `bsl.c`, `daclient.c`), with GPT handling in `gpt.c` and the
 CLI in `main.c`. The wire-format and CRC headers are shared with the payload
-(`../include/da_proto.h`, `../include/da_crc.h`) so both ends can never drift.
+(`../protocol/da_proto.h`, `../protocol/da_crc.h`) so both ends can never drift.
 
 ## Build
 
@@ -21,12 +23,13 @@ CLI in `main.c`. The wire-format and CRC headers are shared with the payload
 make           # needs libusb-1.0 dev (Fedora: dnf install libusb1-devel)
 ```
 
-Produces `./sc9832e-dl`.
+Produces `./unisoc-dl`.
 
 ## Usage
 
 ```
-sc9832e-dl [--wait MS] <command> [args]
+unisoc-dl [--soc NAME] [--wait MS] <command> [args]
+          --soc sc9832e (default) | ums512
 
 Loader (device in BootROM download mode, 1782:4d00):
   load <payload.bin> [addr] [--exec-lr [slot]]   upload to iRAM and run
@@ -50,13 +53,14 @@ Agent (payload running):
 Examples:
 
 ```bash
-sudo ./sc9832e-dl load ../build/da.bin         # inject + run the DA
-sudo ./sc9832e-dl info
-sudo ./sc9832e-dl gpt
-sudo ./sc9832e-dl flash system system.img      # resolve 'system' via GPT, write
-sudo ./sc9832e-dl dump boot -o boot.img
-sudo ./sc9832e-dl read user 0 1 -o mbr.bin
-sudo ./sc9832e-dl autoload ../build/da.bin -- info
+S=ums512                                           # or sc9832e
+sudo ./unisoc-dl --soc $S load ../payload/build/$S/da.bin   # inject + run the DA
+sudo ./unisoc-dl --soc $S info
+sudo ./unisoc-dl --soc $S gpt
+sudo ./unisoc-dl --soc $S flash system system.img  # resolve 'system' via GPT, write
+sudo ./unisoc-dl --soc $S dump boot -o boot.img
+sudo ./unisoc-dl --soc $S read user 0 1 -o mbr.bin
+sudo ./unisoc-dl --soc $S autoload ../payload/build/$S/da.bin -- info
 ```
 
 Root (or a udev rule for `1782:4d00`) is required for raw USB access.

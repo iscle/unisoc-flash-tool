@@ -1,6 +1,7 @@
 #include "log.h"
 #include "common.h"
 #include "config.h"
+#include "uart.h"
 
 #include <stdarg.h>
 
@@ -13,6 +14,7 @@ void log_init(void)
 	s_head = 0;
 	s_wrapped = false;
 	memset(s_ring, 0, sizeof(s_ring));
+	uart_init();                 /* mirror the log to the serial console */
 }
 
 static void put(char c)
@@ -22,6 +24,7 @@ static void put(char c)
 		s_head = 0;
 		s_wrapped = true;
 	}
+	uart_putc(c);                /* live serial console, in addition to the ring */
 }
 
 static void puts_(const char *s)

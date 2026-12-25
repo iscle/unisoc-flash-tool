@@ -1,6 +1,8 @@
 # build artifacts
 build/
+payload/build/
 host/build/
+host/unisoc-dl
 host/sc9832e-dl
 *.o
 *.elf
