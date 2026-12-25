@@ -1,5 +1,5 @@
 /*
- * Wire protocol + command dispatch for the SC9832E download agent.
+ * Wire protocol + command dispatch for the Unisoc/Spreadtrum download agent.
  *
  * Design guarantees honoured here:
  *  - Stateless, absolutely-addressed commands ({partition, lba, count}).

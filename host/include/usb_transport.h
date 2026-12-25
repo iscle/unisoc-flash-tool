@@ -1,5 +1,5 @@
 /*
- * libusb transport for the SC9832E host tool. Binds the vendor interface
+ * libusb transport for the Unisoc/Spreadtrum host tool. Binds the vendor interface
  * (VID 0x1782 / PID 0x4D00) presented by both the BootROM loader and our
  * running download agent, discovers the bulk IN/OUT endpoints, and offers
  * timeout-bounded bulk read/write with the high-speed ZLP terminator quirk.

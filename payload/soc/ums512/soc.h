@@ -17,6 +17,8 @@
 
 #include "common.h"
 
+#define SOC_NAME "ums512"
+
 /* ---- iRAM layout (fallbacks; the Makefile -D from soc.mk wins) --------- *
  * iRAM base is 0x5000_0000 (same family as sharkle; INTER_RAM_BEGIN in the BSP
  * = 0x5000_3000). The vendor FDL1 links at 0x5000_5700 with a 0x6000 download

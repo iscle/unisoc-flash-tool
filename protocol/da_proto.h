@@ -1,5 +1,5 @@
 /*
- * Shared wire-protocol definitions for the SC9832E download agent.
+ * Shared wire-protocol definitions for the Unisoc/Spreadtrum download agent.
  *
  * Included by BOTH the device payload and the host tool, so the frame layout
  * is defined exactly once. Both ends are little-endian (ARM + x86), so the

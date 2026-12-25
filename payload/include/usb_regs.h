@@ -1,5 +1,5 @@
 /*
- * SC9832E USB: Mentor MUSB 2.0 High-Speed device controller + Spreadtrum
+  * Mentor MUSB 2.0 High-Speed USB device controller register map + Spreadtrum
  * scatter-gather DMA linklist engine. Register facts from the BSP
  * sprd_musb2_driver.c / sprd_musb2_def.h; re-expressed here.
  *

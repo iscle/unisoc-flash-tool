@@ -1,5 +1,5 @@
 /*
- * eMMC driver for the SC9832E download agent.
+ * eMMC driver for the Unisoc/Spreadtrum download agent.
  *
  * SDHCI "v40" in Host Version 4 mode with SDMA (single contiguous buffer,
  * physical address written to SYS_ADDR; no ADMA2 descriptor table, matching

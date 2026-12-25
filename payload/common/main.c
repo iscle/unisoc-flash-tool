@@ -1,5 +1,5 @@
 /*
- * SC9832E / SL8541E download-agent payload entry.
+ * Download-agent payload entry (Unisoc/Spreadtrum, SoC selected at build time).
  *
  * Runs from on-chip iRAM, no DRAM. Order of bring-up:
  *   1. log ring              (so every later step is traceable via DUMP_LOG)
@@ -23,8 +23,8 @@
 int main(void)
 {
 	log_init();
-	LOG("=== SC9832E download agent, load=%p ===\n",
-	    (void *)(uintptr_t)DA_LOAD_ADDRESS);
+	LOG("=== unisoc download agent [%s], load=%p ===\n",
+	    SOC_NAME, (void *)(uintptr_t)DA_LOAD_ADDRESS);
 
 	if (usb_init() != SUCCESS)
 		LOG("main: usb_init failed\n");

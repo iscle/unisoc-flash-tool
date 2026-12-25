@@ -1,5 +1,5 @@
 /*
- * SC9832E eMMC controller: SDHCI "v40" register map (Host Version 4 mode,
+ * Spreadtrum eMMC controller: SDHCI "v40" register map (Host Version 4 mode,
  * SDMA with 64-bit addressing). Register facts from the BSP sdio_reg_r8p0.h;
  * layout and command encoding re-expressed here, no BSP code reused.
  */

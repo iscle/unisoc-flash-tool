@@ -1,5 +1,5 @@
 /*
- * MUSB 2.0 HS bulk device driver for the SC9832E download agent.
+ * MUSB 2.0 HS bulk device driver for the Unisoc/Spreadtrum download agent.
  *
  * Polled (no interrupts). EP0 does minimal control/enumeration via PIO;
  * bulk EP5(IN)/EP6(OUT) move data through the Spreadtrum DMA linklist engine.

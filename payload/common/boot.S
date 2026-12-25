@@ -1,5 +1,5 @@
 /*
- * AArch64 startup for the SC9832E download-agent payload.
+ * AArch64 startup for the download-agent payload (SoC-selected).
  *
  * The BootROM enters the payload at _start. Per the stock loader sources the
  * entry EL is NOT guaranteed (could be EL3/EL2/EL1), so this code is

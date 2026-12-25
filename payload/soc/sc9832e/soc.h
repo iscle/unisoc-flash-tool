@@ -12,6 +12,8 @@
 
 #include "common.h"
 
+#define SOC_NAME "sc9832e"
+
 /* ---- iRAM layout (fallbacks; the Makefile -D from soc.mk wins) --------- *
  * iRAM window: 0x5000_0000 .. 0x5001_0000 (64 KiB). The BootROM keeps scratch
  * and the saved-LR slot (exec_lr target 0x4f18) in the low part while it hands
