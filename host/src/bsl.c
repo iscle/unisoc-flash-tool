@@ -145,26 +145,8 @@ int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
 	if (bsl_cmd(d, BSL_CMD_CONNECT, NULL, 0) != 0)
 		return -1;
 
-	if (exec_lr_addr) {
-		/* Secure-unit workaround: overwrite the MIDST handler's saved LR
-		 * so it returns into our payload at addr+0x200 (past the 0x200
-		 * DHTB header slot). Payload bytes are little-endian memory. */
-		uint8_t lr[8];
-		uint32_t entry = addr + 0x200;
-		be32(arg, exec_lr_addr);
-		be32(arg + 4, 8);
-		if (bsl_cmd(d, BSL_CMD_START_DATA, arg, 8) != 0)
-			return -1;
-		lr[0] = entry; lr[1] = entry >> 8; lr[2] = entry >> 16; lr[3] = entry >> 24;
-		lr[4] = lr[5] = lr[6] = lr[7] = 0;
-		if (bsl_cmd(d, BSL_CMD_MIDST_DATA, lr, 8) != 0)
-			return -1;
-		/* The handler returns into the payload; no END/EXEC needed. */
-		fprintf(stderr, "bsl: exec_lr workaround issued (entry 0x%08x)\n",
-			entry);
-		return 0;
-	}
-
+	/* Upload the payload into iRAM: START_DATA + MIDST_DATA... + END_DATA.
+	 * This stages the bytes at `addr` but does NOT run them yet. */
 	be32(arg, addr);
 	be32(arg + 4, (uint32_t)size);
 	if (bsl_cmd(d, BSL_CMD_START_DATA, arg, 8) != 0)
@@ -182,6 +164,36 @@ int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
 
 	if (bsl_cmd(d, BSL_CMD_END_DATA, NULL, 0) != 0)
 		return -1;
+
+	if (exec_lr_addr) {
+		/* Secure / CID-locked unit: BSL_CMD_EXEC_DATA would make the BootROM
+		 * verify the payload's signature and reject our unsigned image. So
+		 * instead of EXEC, overwrite the MIDST handler's saved LR on the
+		 * BootROM stack (a second START_DATA aimed at exec_lr_addr, then an
+		 * 8-byte MIDST): its `ret` then jumps straight into the payload we
+		 * just uploaded, bypassing the signature check.
+		 *
+		 * Entry = addr: the payload's _start is linked at DA_LOAD_ADDRESS,
+		 * which equals the load addr, and it has no 0x200 header. (The stock
+		 * Spreadtrum FDL does carry a 0x200 header, hence the +0x200 seen in
+		 * other loaders; this from-scratch payload does not.) */
+		uint8_t lr[8];
+		uint32_t entry = addr;
+		be32(arg, exec_lr_addr);
+		be32(arg + 4, 8);
+		if (bsl_cmd(d, BSL_CMD_START_DATA, arg, 8) != 0)
+			return -1;
+		lr[0] = entry; lr[1] = entry >> 8; lr[2] = entry >> 16; lr[3] = entry >> 24;
+		lr[4] = lr[5] = lr[6] = lr[7] = 0;
+		if (bsl_cmd(d, BSL_CMD_MIDST_DATA, lr, 8) != 0)
+			return -1;
+		/* The handler returns into the payload; no EXEC needed. */
+		fprintf(stderr,
+			"bsl: payload staged at 0x%08x; exec_lr LR-overwrite slot 0x%x -> entry 0x%08x\n",
+			addr, exec_lr_addr, entry);
+		return 0;
+	}
+
 	if (bsl_cmd(d, BSL_CMD_EXEC_DATA, NULL, 0) != 0)
 		return -1;
 
