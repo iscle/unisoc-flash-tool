@@ -1,0 +1,56 @@
+/* Linker script template for the SC9832E download-agent payload.
+ * Preprocessed by the Makefile, which supplies DA_LOAD_ADDRESS, DA_IRAM_END
+ * and DA_STACK_SIZE as plain numbers (single source of truth: the Makefile).
+ * The payload is linked for and runs entirely from on-chip iRAM. */
+
+ENTRY(_start)
+
+MEMORY
+{
+    IRAM (rwx) : ORIGIN = DA_LOAD_ADDRESS, LENGTH = (DA_IRAM_END - DA_LOAD_ADDRESS)
+}
+
+SECTIONS
+{
+    . = DA_LOAD_ADDRESS;
+
+    .text : {
+        KEEP(*(.text.boot))
+        *(.text*)
+    } > IRAM
+
+    .rodata : {
+        *(.rodata*)
+        *(.srodata*)
+    } > IRAM
+
+    .data : {
+        *(.data*)
+        *(.sdata*)
+    } > IRAM
+
+    .bss : {
+        . = ALIGN(16);
+        __bss_start = .;
+        *(.bss*)
+        *(.sbss*)
+        *(COMMON)
+        . = ALIGN(16);
+        __bss_end = .;
+    } > IRAM
+
+    . = ALIGN(16);
+    __stack_bottom = .;
+    . += DA_STACK_SIZE;
+    __stack_top = .;
+
+    _end = .;
+
+    /DISCARD/ : {
+        *(.comment)
+        *(.note*)
+        *(.debug*)
+        *(.ARM.attributes)
+        *(.eh_frame*)
+    }
+}

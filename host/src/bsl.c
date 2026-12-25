@@ -1,0 +1,189 @@
+#include "bsl.h"
+#include "da_crc.h"      /* da_crc16 == spd_crc16 (poly 0x1021, init 0) */
+
+#include <stdio.h>
+#include <string.h>
+
+#define HDLC_FLAG    0x7e
+#define HDLC_ESCAPE  0x7d
+#define BSL_TIMEOUT  3000   /* ms */
+
+/* ---- framing ---- */
+
+static int transcode(uint8_t *dst, const uint8_t *src, int n)
+{
+	int o = 0, i;
+	for (i = 0; i < n; i++) {
+		uint8_t b = src[i];
+		if (b == HDLC_FLAG || b == HDLC_ESCAPE) {
+			dst[o++] = HDLC_ESCAPE;
+			dst[o++] = b ^ 0x20;
+		} else {
+			dst[o++] = b;
+		}
+	}
+	return o;
+}
+
+/* Build pkt = [type BE16][len BE16][data][crc16 BE16], then frame it. */
+static int bsl_frame(uint8_t *out, int type, const uint8_t *data, int len)
+{
+	uint8_t pkt[8 + 65536];
+	int n = 0, o;
+	uint16_t crc;
+
+	pkt[n++] = (type >> 8) & 0xff;
+	pkt[n++] = type & 0xff;
+	pkt[n++] = (len >> 8) & 0xff;
+	pkt[n++] = len & 0xff;
+	if (len) {
+		memcpy(pkt + n, data, len);
+		n += len;
+	}
+	crc = da_crc16(pkt, n);
+	pkt[n++] = (crc >> 8) & 0xff;
+	pkt[n++] = crc & 0xff;
+
+	o = 0;
+	out[o++] = HDLC_FLAG;
+	o += transcode(out + o, pkt, n);
+	out[o++] = HDLC_FLAG;
+	return o;
+}
+
+static int bsl_send(usb_dev_t *d, int type, const uint8_t *data, int len)
+{
+	static uint8_t out[2 * (8 + 65536)];
+	int n = bsl_frame(out, type, data, len);
+	int rc = usb_bulk_out(d, out, n, BSL_TIMEOUT);
+	return (rc == n) ? 0 : -1;
+}
+
+/* Receive one framed reply; return the BSL response type, or <0. */
+static int bsl_recv_type(usb_dev_t *d)
+{
+	uint8_t raw[4096], pkt[4096];
+	int n, i, o = 0, in = 0;
+
+	n = usb_bulk_in(d, raw, sizeof(raw), BSL_TIMEOUT);
+	if (n <= 0)
+		return -1;
+
+	/* De-frame: strip leading/trailing 0x7e, un-escape 0x7d. */
+	for (i = 0; i < n; i++) {
+		uint8_t b = raw[i];
+		if (b == HDLC_FLAG) {
+			if (!in) { in = 1; continue; }   /* frame start */
+			break;                           /* frame end   */
+		}
+		if (!in)
+			continue;
+		if (b == HDLC_ESCAPE) {
+			if (++i >= n)
+				break;
+			pkt[o++] = raw[i] ^ 0x20;
+		} else {
+			pkt[o++] = b;
+		}
+		if (o >= (int)sizeof(pkt))
+			break;
+	}
+	if (o < 4)
+		return -1;
+	return (pkt[0] << 8) | pkt[1];   /* type is BE u16 */
+}
+
+static int bsl_cmd(usb_dev_t *d, int type, const uint8_t *data, int len)
+{
+	int rep;
+	if (bsl_send(d, type, data, len) != 0)
+		return -1;
+	rep = bsl_recv_type(d);
+	if (rep != BSL_REP_ACK) {
+		fprintf(stderr, "bsl: cmd 0x%02x -> reply 0x%02x (expected ACK)\n",
+			type, rep);
+		return -1;
+	}
+	return 0;
+}
+
+static void be32(uint8_t *p, uint32_t v)
+{
+	p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+}
+
+#ifdef BSL_TESTHOOK
+int bsl_test_frame(uint8_t *out, int type, const uint8_t *data, int len)
+{
+	return bsl_frame(out, type, data, len);
+}
+#endif
+
+/* ---- public ---- */
+
+int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
+		      size_t size, unsigned chunk, uint32_t exec_lr_addr)
+{
+	uint8_t arg[8];
+	int rep;
+	size_t off;
+
+	if (chunk == 0 || chunk > 0xf000)
+		chunk = 528;
+
+	/* Hello: a single raw 0x7e, expect the version banner. */
+	{
+		uint8_t hello = HDLC_FLAG;
+		usb_bulk_out(d, &hello, 1, BSL_TIMEOUT);
+		rep = bsl_recv_type(d);
+		if (rep != BSL_REP_VER)
+			fprintf(stderr,
+				"bsl: hello reply 0x%02x (expected VER 0x81) - continuing\n",
+				rep);
+	}
+
+	if (bsl_cmd(d, BSL_CMD_CONNECT, NULL, 0) != 0)
+		return -1;
+
+	if (exec_lr_addr) {
+		/* Secure-unit workaround: overwrite the MIDST handler's saved LR
+		 * so it returns into our payload at addr+0x200 (past the 0x200
+		 * DHTB header slot). Payload bytes are little-endian memory. */
+		uint8_t lr[8];
+		uint32_t entry = addr + 0x200;
+		be32(arg, exec_lr_addr);
+		be32(arg + 4, 8);
+		if (bsl_cmd(d, BSL_CMD_START_DATA, arg, 8) != 0)
+			return -1;
+		lr[0] = entry; lr[1] = entry >> 8; lr[2] = entry >> 16; lr[3] = entry >> 24;
+		lr[4] = lr[5] = lr[6] = lr[7] = 0;
+		if (bsl_cmd(d, BSL_CMD_MIDST_DATA, lr, 8) != 0)
+			return -1;
+		/* The handler returns into the payload; no END/EXEC needed. */
+		fprintf(stderr, "bsl: exec_lr workaround issued (entry 0x%08x)\n",
+			entry);
+		return 0;
+	}
+
+	be32(arg, addr);
+	be32(arg + 4, (uint32_t)size);
+	if (bsl_cmd(d, BSL_CMD_START_DATA, arg, 8) != 0)
+		return -1;
+
+	for (off = 0; off < size; off += chunk) {
+		size_t n = size - off;
+		if (n > chunk)
+			n = chunk;
+		if (bsl_cmd(d, BSL_CMD_MIDST_DATA, blob + off, (int)n) != 0) {
+			fprintf(stderr, "bsl: MIDST_DATA failed at +0x%zx\n", off);
+			return -1;
+		}
+	}
+
+	if (bsl_cmd(d, BSL_CMD_END_DATA, NULL, 0) != 0)
+		return -1;
+	if (bsl_cmd(d, BSL_CMD_EXEC_DATA, NULL, 0) != 0)
+		return -1;
+
+	return 0;
+}

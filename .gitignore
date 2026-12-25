@@ -1,0 +1,8 @@
+# build artifacts
+build/
+host/build/
+host/sc9832e-dl
+*.o
+*.elf
+*.bin
+*.map

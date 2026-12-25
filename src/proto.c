@@ -1,0 +1,308 @@
+/*
+ * Wire protocol + command dispatch for the SC9832E download agent.
+ *
+ * Design guarantees honoured here:
+ *  - Stateless, absolutely-addressed commands ({partition, lba, count}).
+ *  - Always recoverable without a reset: any malformed/truncated/bad-CRC or
+ *    unexpected frame flushes the OUT endpoint, emits a typed NAK and returns
+ *    to IDLE. All receive waits are timeout-bounded.
+ *  - Self-logging via the iRAM ring (DUMP_LOG).
+ *
+ * Chunking policy: each READ/WRITE/ERASE frame operates on at most
+ * DA_MAX_CHUNK bytes (16 blocks). The host splits large transfers and resolves
+ * GPT/partition names, keeping the device minimal and every frame
+ * self-contained (one framed message == one USB bulk transfer).
+ */
+#include "proto.h"
+#include "da_proto.h"
+#include "da_crc.h"
+#include "config.h"
+#include "common.h"
+#include "usb.h"
+#include "emmc.h"
+#include "log.h"
+
+/* Idle receive slice: how long one usb_recv waits before we loop (and pet any
+ * watchdog / service control traffic) and wait again. Not a hard limit — the
+ * device waits forever for the host, in timeout-bounded slices. */
+#define RX_SLICE_US   200000u   /* 200 ms */
+
+static uint8_t rxbuf[DA_MAX_FRAME]  __attribute__((aligned(8)));
+static uint8_t txbuf[DA_MAX_FRAME]  __attribute__((aligned(8)));
+static uint8_t dmabuf[DA_MAX_CHUNK] __attribute__((aligned(64)));
+
+void proto_init(void)
+{
+	/* nothing persistent yet */
+}
+
+/* Assemble and transmit a response frame. If `payload` is NULL the caller has
+ * already placed `len` payload bytes at txbuf+DA_HDR_SIZE. */
+static int send_resp(uint16_t seq, uint8_t opcode, uint8_t flags,
+		     const void *payload, uint32_t len)
+{
+	da_hdr_t *h = (da_hdr_t *)txbuf;
+	uint32_t crc32;
+
+	if (len > DA_MAX_FRAME - DA_HDR_SIZE - DA_CRC32_SIZE)
+		len = DA_MAX_FRAME - DA_HDR_SIZE - DA_CRC32_SIZE;
+
+	h->magic   = DA_MAGIC;
+	h->version = DA_PROTO_VERSION;
+	h->seq     = seq;
+	h->opcode  = opcode;
+	h->flags   = flags;
+	h->length  = len;
+	h->hdr_crc = da_crc16(txbuf, DA_HDR_CRC_COVER);
+
+	if (payload && payload != (txbuf + DA_HDR_SIZE))
+		memcpy(txbuf + DA_HDR_SIZE, payload, len);
+
+	crc32 = da_crc32(txbuf + DA_HDR_SIZE, len);
+	memcpy(txbuf + DA_HDR_SIZE + len, &crc32, DA_CRC32_SIZE);
+
+	return usb_send(txbuf, DA_HDR_SIZE + len + DA_CRC32_SIZE);
+}
+
+static void send_nak(uint16_t seq, uint8_t opcode, uint8_t reason)
+{
+	uint8_t r = reason;
+	LOG("proto: NAK seq=%u op=%02x reason=%u\n", seq, opcode, reason);
+	usb_rx_reset();                 /* flush any desync before replying */
+	send_resp(seq, opcode, DA_FLAG_RESP | DA_FLAG_NAK, &r, 1);
+}
+
+static void send_ack(uint16_t seq, uint8_t opcode)
+{
+	send_resp(seq, opcode, DA_FLAG_RESP | DA_FLAG_LAST, NULL, 0);
+}
+
+/* Find DA_MAGIC in buf[0..n) and return its offset, or -1. Lets us re-align
+ * the byte stream after a desync (design "MAGIC rescan"). */
+static int find_magic(const uint8_t *buf, int n)
+{
+	const uint32_t m = DA_MAGIC;
+	int i;
+	for (i = 0; i + 4 <= n; i++) {
+		if (buf[i] == (uint8_t)(m & 0xff) &&
+		    buf[i + 1] == (uint8_t)((m >> 8) & 0xff) &&
+		    buf[i + 2] == (uint8_t)((m >> 16) & 0xff) &&
+		    buf[i + 3] == (uint8_t)((m >> 24) & 0xff))
+			return i;
+	}
+	return -1;
+}
+
+/* ---- command handlers ---- */
+
+static void do_hello(uint16_t seq)
+{
+	const emmc_info_t *mi = emmc_get_info();
+	da_hello_t *hi = (da_hello_t *)(txbuf + DA_HDR_SIZE);
+
+	hi->proto_version = DA_PROTO_VERSION;
+	hi->fw_version    = 0x00010000u;    /* 1.0.0 */
+	hi->max_chunk     = DA_MAX_CHUNK;
+	hi->block_size    = mi->block_size;
+	hi->sec_count     = mi->sec_count;
+	hi->cid[0] = mi->cid[0]; hi->cid[1] = mi->cid[1];
+	hi->cid[2] = mi->cid[2]; hi->cid[3] = mi->cid[3];
+	hi->bus_width = mi->bus_width;
+	hi->hs = mi->hs;
+	hi->rsvd = 0;
+
+	send_resp(seq, DA_OP_HELLO, DA_FLAG_RESP | DA_FLAG_LAST, NULL,
+		  sizeof(*hi));
+}
+
+static void do_read(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	const da_io_t *io = (const da_io_t *)payload;
+	uint32_t bytes;
+
+	if (plen < sizeof(da_io_t)) { send_nak(seq, DA_OP_READ, DA_NAK_BAD_LENGTH); return; }
+	if (io->count == 0 || io->count * EMMC_BLOCK_SIZE > DA_MAX_CHUNK) {
+		send_nak(seq, DA_OP_READ, DA_NAK_BAD_ARG); return;
+	}
+	bytes = io->count * EMMC_BLOCK_SIZE;
+
+	if (emmc_read(io->partition, io->lba, io->count, dmabuf) != SUCCESS) {
+		send_nak(seq, DA_OP_READ, DA_NAK_EMMC_ERR); return;
+	}
+	memcpy(txbuf + DA_HDR_SIZE, dmabuf, bytes);
+	send_resp(seq, DA_OP_READ, DA_FLAG_RESP | DA_FLAG_LAST, NULL, bytes);
+}
+
+static void do_write(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	const da_io_t *io = (const da_io_t *)payload;
+	uint32_t bytes;
+
+	if (plen < sizeof(da_io_t)) { send_nak(seq, DA_OP_WRITE, DA_NAK_BAD_LENGTH); return; }
+	if (io->count == 0 || io->count * EMMC_BLOCK_SIZE > DA_MAX_CHUNK) {
+		send_nak(seq, DA_OP_WRITE, DA_NAK_BAD_ARG); return;
+	}
+	bytes = io->count * EMMC_BLOCK_SIZE;
+	if (plen < sizeof(da_io_t) + bytes) {
+		send_nak(seq, DA_OP_WRITE, DA_NAK_TRUNCATED); return;
+	}
+
+	memcpy(dmabuf, payload + sizeof(da_io_t), bytes);
+	if (emmc_write(io->partition, io->lba, io->count, dmabuf) != SUCCESS) {
+		send_nak(seq, DA_OP_WRITE, DA_NAK_EMMC_ERR); return;
+	}
+	send_ack(seq, DA_OP_WRITE);
+}
+
+static void do_erase(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	const da_io_t *io = (const da_io_t *)payload;
+
+	if (plen < sizeof(da_io_t)) { send_nak(seq, DA_OP_ERASE, DA_NAK_BAD_LENGTH); return; }
+	if (io->count == 0) { send_nak(seq, DA_OP_ERASE, DA_NAK_BAD_ARG); return; }
+
+	if (emmc_erase(io->partition, io->lba, io->count) != SUCCESS) {
+		send_nak(seq, DA_OP_ERASE, DA_NAK_EMMC_ERR); return;
+	}
+	send_ack(seq, DA_OP_ERASE);
+}
+
+static void do_dump_log(uint16_t seq)
+{
+	uint32_t n = log_snapshot(txbuf + DA_HDR_SIZE, DA_MAX_CHUNK);
+	send_resp(seq, DA_OP_DUMP_LOG, DA_FLAG_RESP | DA_FLAG_LAST, NULL, n);
+}
+
+static void do_read_reg(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	const da_rreg_t *r = (const da_rreg_t *)payload;
+	da_rreg_resp_t resp;
+
+	if (plen < sizeof(*r)) { send_nak(seq, DA_OP_READ_REG, DA_NAK_BAD_LENGTH); return; }
+	resp.value = readl(r->addr);
+	send_resp(seq, DA_OP_READ_REG, DA_FLAG_RESP | DA_FLAG_LAST, &resp, sizeof(resp));
+}
+
+static void do_write_reg(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	const da_wreg_t *w = (const da_wreg_t *)payload;
+
+	if (plen < sizeof(*w)) { send_nak(seq, DA_OP_WRITE_REG, DA_NAK_BAD_LENGTH); return; }
+	writel(w->value, w->addr);
+	send_ack(seq, DA_OP_WRITE_REG);
+}
+
+static void do_reset(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	uint32_t mode = DA_RESET_NORMAL;
+	if (plen >= sizeof(da_reset_t))
+		mode = ((const da_reset_t *)payload)->mode;
+
+	send_ack(seq, DA_OP_RESET);
+	LOG("proto: RESET mode=%u requested\n", mode);
+
+	/*
+	 * A clean SoC reset requires the PMIC/WDG, whose base/owner the design
+	 * flags as unconfirmed on this unit, so we do not poke an unverified
+	 * watchdog. We quiesce and halt; the host can power-cycle the device
+	 * (which re-enters BootROM download mode). Honest and safe.
+	 */
+	mdelay(10);
+#ifndef DA_PROTO_TESTHOOK
+	for (;;)
+		__asm__ volatile("wfe");
+#endif
+}
+
+/* ---- one message ---- */
+
+static void handle_frame(int n)
+{
+	da_hdr_t *h;
+	uint16_t seq;
+	uint8_t  op;
+	uint32_t length, crc_calc, crc_wire;
+	const uint8_t *payload;
+	int off;
+
+	if (n < (int)(DA_HDR_SIZE + DA_CRC32_SIZE)) {
+		send_nak(0, 0, DA_NAK_TRUNCATED);
+		return;
+	}
+
+	/* Re-align to MAGIC if the transfer did not start on it. */
+	h = (da_hdr_t *)rxbuf;
+	if (h->magic != DA_MAGIC) {
+		off = find_magic(rxbuf, n);
+		if (off < 0) { send_nak(0, 0, DA_NAK_BAD_MAGIC); return; }
+		memmove(rxbuf, rxbuf + off, (size_t)(n - off));
+		n -= off;
+		if (n < (int)(DA_HDR_SIZE + DA_CRC32_SIZE)) {
+			send_nak(0, 0, DA_NAK_TRUNCATED); return;
+		}
+	}
+
+	seq = h->seq;
+	op  = h->opcode;
+
+	if (da_crc16(rxbuf, DA_HDR_CRC_COVER) != h->hdr_crc) {
+		send_nak(seq, op, DA_NAK_BAD_HDR_CRC); return;
+	}
+	if (h->version != DA_PROTO_VERSION) {
+		send_nak(seq, op, DA_NAK_BAD_VERSION); return;
+	}
+
+	length = h->length;
+	if (length > DA_MAX_FRAME - DA_HDR_SIZE - DA_CRC32_SIZE) {
+		send_nak(seq, op, DA_NAK_BAD_LENGTH); return;
+	}
+	if (n < (int)(DA_HDR_SIZE + length + DA_CRC32_SIZE)) {
+		send_nak(seq, op, DA_NAK_TRUNCATED); return;
+	}
+
+	payload = rxbuf + DA_HDR_SIZE;
+	crc_calc = da_crc32(payload, length);
+	memcpy(&crc_wire, payload + length, DA_CRC32_SIZE);
+	if (crc_calc != crc_wire) {
+		send_nak(seq, op, DA_NAK_BAD_CRC32); return;
+	}
+
+	switch (op) {
+	case DA_OP_HELLO:     do_hello(seq); break;
+	case DA_OP_READ:      do_read(seq, payload, length); break;
+	case DA_OP_WRITE:     do_write(seq, payload, length); break;
+	case DA_OP_ERASE:     do_erase(seq, payload, length); break;
+	case DA_OP_DUMP_LOG:  do_dump_log(seq); break;
+	case DA_OP_PING:      send_ack(seq, DA_OP_PING); break;
+	case DA_OP_RESYNC:    usb_rx_reset(); send_ack(seq, DA_OP_RESYNC); break;
+	case DA_OP_READ_REG:  do_read_reg(seq, payload, length); break;
+	case DA_OP_WRITE_REG: do_write_reg(seq, payload, length); break;
+	case DA_OP_RESET:     do_reset(seq, payload, length); break;
+	default:              send_nak(seq, op, DA_NAK_BAD_OPCODE); break;
+	}
+}
+
+#ifdef DA_PROTO_TESTHOOK
+/* Test-only: inject a raw received frame of n bytes and run one dispatch.
+ * Lets a host-side harness exercise the real validate/dispatch/response code
+ * against mock usb/emmc/log, with no hardware. Not built into the payload. */
+void proto_test_inject(const uint8_t *p, int n)
+{
+	memcpy(rxbuf, p, (size_t)n);
+	handle_frame(n);
+}
+uint8_t *proto_test_rxbuf(void) { return rxbuf; }
+#endif
+
+void proto_run(void)
+{
+	LOG("proto: dispatch loop up (max_chunk=%u)\n", DA_MAX_CHUNK);
+	for (;;) {
+		int n = usb_recv(rxbuf, DA_MAX_FRAME, RX_SLICE_US);
+		if (n > 0)
+			handle_frame(n);
+		else if (n < 0)
+			usb_rx_reset();   /* controller hiccup: re-arm, stay idle */
+		/* n == 0: idle slice elapsed, loop and wait again */
+	}
+}

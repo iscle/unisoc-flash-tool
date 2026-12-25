@@ -1,0 +1,117 @@
+/*
+ * Shared wire-protocol definitions for the SC9832E download agent.
+ *
+ * Included by BOTH the device payload and the host tool, so the frame layout
+ * is defined exactly once. Both ends are little-endian (ARM + x86), so the
+ * packed header maps directly to the wire; CRCs are computed over raw bytes.
+ *
+ * Framing (design §5.1):
+ *   +--------+---------+-----+--------+-------+--------+-----------+---------+--------------+
+ *   | MAGIC  | version | seq | opcode | flags | length | hdr-CRC16 | payload | payload CRC32|
+ *   | 4 B    | 1 B     | 2 B | 1 B    | 1 B   | 4 B    | 2 B       | 0..N B  | 4 B          |
+ *   +--------+---------+-----+--------+-------+--------+-----------+---------+--------------+
+ *
+ * - hdr-CRC16 covers the first 13 bytes (magic..length) so `length` is trusted
+ *   before any payload is read.
+ * - payload-CRC32 covers the payload bytes only.
+ * - Every request/response echoes `seq`.
+ * - Commands are absolutely addressed ({partition, lba, count}); there is no
+ *   hidden cursor, so host and device can never drift out of sync.
+ */
+#ifndef __DA_PROTO_H__
+#define __DA_PROTO_H__
+
+#ifdef __DA_PAYLOAD__
+#include "types.h"
+#else
+#include <stdint.h>
+#endif
+
+#define DA_PROTO_VERSION   1
+
+/* On-wire magic. As a little-endian u32 this is the byte sequence 'D','A','9','1'. */
+#define DA_MAGIC           0x31394144u
+
+#define DA_HDR_SIZE        15u   /* bytes up to and including hdr-CRC16   */
+#define DA_HDR_CRC_COVER   13u   /* magic..length (hdr-CRC16 covers this) */
+#define DA_CRC32_SIZE      4u
+
+typedef struct __attribute__((packed)) {
+	uint32_t magic;
+	uint8_t  version;
+	uint16_t seq;
+	uint8_t  opcode;
+	uint8_t  flags;
+	uint32_t length;     /* payload length in bytes */
+	uint16_t hdr_crc;    /* CRC16 over bytes [0..13) */
+} da_hdr_t;
+
+/* opcodes */
+enum {
+	DA_OP_HELLO     = 0x01,  /* identify / device info          */
+	DA_OP_READ      = 0x02,  /* read blocks   (req: da_io_t)    */
+	DA_OP_WRITE     = 0x03,  /* write blocks  (req: da_io_t+data)*/
+	DA_OP_ERASE     = 0x04,  /* erase/trim    (req: da_io_t)    */
+	DA_OP_DUMP_LOG  = 0x05,  /* fetch iRAM log ring             */
+	DA_OP_PING      = 0x06,  /* liveness                        */
+	DA_OP_RESYNC    = 0x07,  /* explicit resync (flush + idle)  */
+	DA_OP_READ_REG  = 0x08,  /* 32-bit MMIO peek (debug)        */
+	DA_OP_WRITE_REG = 0x09,  /* 32-bit MMIO poke (debug)        */
+	DA_OP_RESET     = 0x0A,  /* reboot to a selectable mode     */
+};
+
+/* flags */
+#define DA_FLAG_RESP   0x01   /* frame is a response                 */
+#define DA_FLAG_NAK    0x02   /* response is a NAK; payload[0]=reason */
+#define DA_FLAG_MORE   0x04   /* more response frames follow          */
+#define DA_FLAG_LAST   0x08   /* final response frame                 */
+
+/* NAK reason codes (payload byte 0 when DA_FLAG_NAK is set) */
+enum {
+	DA_NAK_NONE        = 0,
+	DA_NAK_BAD_MAGIC   = 1,
+	DA_NAK_BAD_HDR_CRC = 2,
+	DA_NAK_BAD_CRC32   = 3,
+	DA_NAK_BAD_VERSION = 4,
+	DA_NAK_BAD_LENGTH  = 5,
+	DA_NAK_BAD_OPCODE  = 6,
+	DA_NAK_BAD_ARG     = 7,
+	DA_NAK_EMMC_ERR    = 8,
+	DA_NAK_NOT_READY   = 9,
+	DA_NAK_TRUNCATED   = 10,
+};
+
+/* READ/WRITE/ERASE request header (WRITE is followed by count*block_size data) */
+typedef struct __attribute__((packed)) {
+	uint8_t  partition;   /* 0=USER 1=BOOT1 2=BOOT2 3=RPMB */
+	uint8_t  rsvd[3];
+	uint32_t lba;         /* starting block */
+	uint32_t count;       /* number of 512-byte blocks */
+} da_io_t;
+
+/* HELLO response payload */
+typedef struct __attribute__((packed)) {
+	uint32_t proto_version;
+	uint32_t fw_version;
+	uint32_t max_chunk;    /* max data bytes per frame payload */
+	uint32_t block_size;   /* 512 */
+	uint32_t sec_count;    /* total 512-byte sectors (USER)   */
+	uint32_t cid[4];       /* raw CMD2 response words         */
+	uint8_t  bus_width;    /* 1 or 8 */
+	uint8_t  hs;           /* high-speed enabled */
+	uint16_t rsvd;
+} da_hello_t;
+
+/* READ_REG request / response, WRITE_REG request */
+typedef struct __attribute__((packed)) { uint32_t addr; }            da_rreg_t;
+typedef struct __attribute__((packed)) { uint32_t value; }           da_rreg_resp_t;
+typedef struct __attribute__((packed)) { uint32_t addr, value; }     da_wreg_t;
+typedef struct __attribute__((packed)) { uint32_t mode; }            da_reset_t;
+
+/* RESET modes */
+enum {
+	DA_RESET_NORMAL   = 0,
+	DA_RESET_LOADER   = 1,  /* back to BootROM download mode (best effort) */
+};
+
+#endif /* __DA_PROTO_H__ */

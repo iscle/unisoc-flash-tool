@@ -1,0 +1,404 @@
+/*
+ * eMMC driver for the SC9832E download agent.
+ *
+ * SDHCI "v40" in Host Version 4 mode with SDMA (single contiguous buffer,
+ * physical address written to SYS_ADDR; no ADMA2 descriptor table, matching
+ * the controller the BSP drives). The MMU and D-cache are left disabled by
+ * boot.S, so data accesses are non-cacheable and the SDMA engine is coherent
+ * with our iRAM buffers; dsb() barriers bracket each transfer.
+ *
+ * The BSP driver is read-only; the WRITE (CMD24/25) and ERASE (CMD35/36/38)
+ * paths and the RPMB partition selector here are our own, following the same
+ * command-compose conventions.
+ */
+#include "emmc.h"
+#include "emmc_regs.h"
+#include "common.h"
+#include "log.h"
+
+#define EMMC_BASE_CLOCK   384000000u
+#define EMMC_CLK_ID       400000u      /* identification mode clock  */
+#define EMMC_CLK_XFER     48000000u    /* high-speed transfer clock  */
+
+/* Per-command completion timeouts (microsecond poll budget). */
+#define TMO_CMD           100000u      /* 100 ms */
+#define TMO_DATA          2000000u     /* 2 s    */
+#define TMO_BUSY          5000000u     /* 5 s (erase/switch busy)    */
+
+static emmc_info_t s_info;
+static uint32_t    s_resp[4];
+static uint32_t    s_cur_part = 0xffffffffu;
+static bool        s_ready;
+
+/* -------------------------------------------------------- clock helpers */
+
+static void sd_clk(bool on)
+{
+	if (on) {
+		EMMC->EMMC_CLK_CTRL |= CLK_SD_EN;
+	} else if (EMMC->EMMC_CLK_CTRL & CLK_SD_EN) {
+		EMMC->EMMC_CLK_CTRL &= ~CLK_SD_EN;
+		mdelay(1);
+	}
+}
+
+static int internal_clk_on(void)
+{
+	int cnt = 100000;
+	EMMC->EMMC_CLK_CTRL |= CLK_INT_EN;
+	while (!(EMMC->EMMC_CLK_CTRL & CLK_INT_STABLE) && --cnt)
+		udelay(1);
+	return cnt ? SUCCESS : ERROR;
+}
+
+/* Program the SDCLK divider for the requested bus clock, mirroring the BSP's
+ * 2x-source divider math exactly. */
+static void clk_freq_set(uint32_t target)
+{
+	uint32_t base = EMMC_BASE_CLOCK;
+	uint32_t div, reg;
+
+	if (base < target * 2) {
+		div = 0;
+	} else {
+		div = base / (target * 2);
+		if ((base / (div ? div : 1)) > target * 2)
+			div++;
+	}
+	if (div % 2)
+		div = (div + 1) / 2;
+	else
+		div = div / 2;
+
+	reg = EMMC->EMMC_CLK_CTRL;
+	reg &= ~(0x3ffu << CLK_DIV_SHIFT);
+	reg |= ((div >> 8) & 0x3u) << 6;
+	reg |= (div & 0xffu) << 8;
+	EMMC->EMMC_CLK_CTRL = reg;
+}
+
+static void set_clk(uint32_t target)
+{
+	sd_clk(false);
+	clk_freq_set(target);
+	sd_clk(true);
+}
+
+static void reset_all(void)
+{
+	int cnt = 100000;
+	sd_clk(false);
+	EMMC->EMMC_CLK_CTRL |= CLK_RST_ALL;
+	while ((EMMC->EMMC_CLK_CTRL & CLK_RST_ALL) && --cnt)
+		udelay(1);
+}
+
+static void reset_cmd_dat(void)
+{
+	int cnt = 100000;
+	EMMC->EMMC_CLK_CTRL |= (CLK_RST_CMD | CLK_RST_DAT);
+	while ((EMMC->EMMC_CLK_CTRL & (CLK_RST_CMD | CLK_RST_DAT)) && --cnt)
+		udelay(1);
+}
+
+/* -------------------------------------------------------- command engine */
+
+static int wait_done(uint32_t done_bit, uint32_t timeout_us)
+{
+	while (timeout_us--) {
+		uint32_t s = EMMC->INT_STA;
+
+		if (s & INT_ERR) {
+			LOG("emmc: int err sta=%08x\n", s);
+			EMMC->INT_STA = s;      /* W1C */
+			return ERROR;
+		}
+		if (s & INT_DMA) {
+			/* SDMA boundary (not expected for <=8KB chunks): ack by
+			 * re-writing the system address the controller advanced. */
+			EMMC->SYS_ADDR_L = EMMC->SYS_ADDR_L;
+			EMMC->INT_STA = INT_DMA;
+		}
+		if (s & done_bit) {
+			EMMC->INT_STA = done_bit;
+			return SUCCESS;
+		}
+		udelay(1);
+	}
+	LOG("emmc: cmd timeout (want %08x)\n", done_bit);
+	return ERROR;
+}
+
+static int emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp, uint32_t tm,
+		    bool data, uint32_t bsize, uint32_t bcnt, void *buf,
+		    uint32_t timeout_us)
+{
+	uint32_t cmdreg, done_bit;
+	int ret;
+
+	EMMC->INT_STA = 0xffffffffu;        /* clear stale status */
+
+	if (data) {
+		dsb();
+		EMMC->SYS_ADDR_L = (uint32_t)(uintptr_t)buf;
+		EMMC->SYS_ADDR_H = 0;           /* iRAM is below 4 GiB */
+		EMMC->DMA_BLK_SIZE = bsize;
+		EMMC->DMA_BLK_COUNT = bcnt;
+	}
+
+	EMMC->CMD_ARGUMENT = arg;
+
+	cmdreg = CMD_INDEX(idx) | resp | tm | (data ? CMD_DATA_PRESENT : 0);
+	EMMC->CMD_TRANSMODE = cmdreg;
+
+	done_bit = (data || resp == RSP_R1B) ? INT_XFER_COMPLETE
+					     : INT_CMD_COMPLETE;
+	ret = wait_done(done_bit, timeout_us);
+
+	s_resp[0] = EMMC->RSP0;
+	s_resp[1] = EMMC->RSP1;
+	s_resp[2] = EMMC->RSP2;
+	s_resp[3] = EMMC->RSP3;
+
+	if (data)
+		dsb();
+
+	reset_cmd_dat();
+	return ret;
+}
+
+/* CMD13: wait until the card reports READY_FOR_DATA. */
+static int wait_card_ready(void)
+{
+	int cnt = 100000;
+	while (cnt--) {
+		if (emmc_cmd(MMC_SEND_STATUS, (uint32_t)s_info.rca << 16,
+			     RSP_R1, 0, false, 0, 0, NULL, TMO_CMD) != SUCCESS)
+			return ERROR;
+		if (s_resp[0] & BIT(8))         /* READY_FOR_DATA */
+			return SUCCESS;
+		udelay(50);
+	}
+	return ERROR;
+}
+
+static int emmc_switch(uint32_t index, uint32_t value)
+{
+	if (emmc_cmd(MMC_SWITCH_CMD, SWITCH_ARG(index, value), RSP_R1B,
+		     0, false, 0, 0, NULL, TMO_BUSY) != SUCCESS)
+		return ERROR;
+	return wait_card_ready();
+}
+
+static int select_partition(uint32_t partition)
+{
+	uint32_t access;
+
+	if (partition == s_cur_part)
+		return SUCCESS;
+
+	switch (partition) {
+	case EMMC_PART_USER:  access = PART_ACCESS_USER;  break;
+	case EMMC_PART_BOOT1: access = PART_ACCESS_BOOT1; break;
+	case EMMC_PART_BOOT2: access = PART_ACCESS_BOOT2; break;
+	case EMMC_PART_RPMB:  access = PART_ACCESS_RPMB;  break;
+	default: return ERROR;
+	}
+
+	if (emmc_switch(EXT_CSD_PARTITION_CONFIG,
+			PART_CFG_BOOT_EN | access) != SUCCESS) {
+		LOG("emmc: partition switch to %u failed\n", partition);
+		return ERROR;
+	}
+	s_cur_part = partition;
+	return SUCCESS;
+}
+
+/* ---------------------------------------------------------------- init */
+
+int emmc_init(void)
+{
+	uint8_t ext_csd[512] __attribute__((aligned(8)));
+
+	s_ready = false;
+	s_cur_part = 0xffffffffu;
+	memset(&s_info, 0, sizeof(s_info));
+	s_info.block_size = EMMC_BLOCK_SIZE;
+	s_info.rca = 1;
+
+	/* Controller reset, mode select. */
+	reset_all();
+	EMMC->HOST_CTL2 |= HC2_ENABLE_64BIT;        /* v4 + 64-bit addressing */
+	EMMC->HOST_CTL1 &= ~HC1_DMA_SEL_MASK;       /* SDMA */
+	EMMC->INT_STA_EN = 0xffffffffu;             /* latch all status bits */
+	EMMC->INT_SIG_EN = 0;                       /* polled, no IRQ line   */
+
+	/* Data timeout counter = max. */
+	EMMC->EMMC_CLK_CTRL =
+		(EMMC->EMMC_CLK_CTRL & ~(0xfu << CLK_TIMEOUT_SHIFT)) |
+		(0xfu << CLK_TIMEOUT_SHIFT);
+
+	/* Identification clock, 1-bit bus. */
+	clk_freq_set(EMMC_CLK_ID);
+	if (internal_clk_on() != SUCCESS) {
+		LOG("emmc: internal clock not stable\n");
+		return ERROR;
+	}
+	sd_clk(true);
+	EMMC->HOST_CTL1 &= ~(HC1_BUSWIDTH_4BIT | HC1_BUSWIDTH_8BIT);
+
+	/* CMD0: go idle. */
+	emmc_cmd(MMC_GO_IDLE_STATE, 0, RSP_NONE, 0, false, 0, 0, NULL, TMO_CMD);
+	mdelay(2);
+
+	/* CMD1: send op cond, poll power-up (OCR bit31). */
+	{
+		int cnt = 1000;
+		int ok = 0;
+		while (cnt--) {
+			if (emmc_cmd(MMC_SEND_OP_COND, MMC_OCR_ARG, RSP_R3,
+				     0, false, 0, 0, NULL, TMO_CMD) == SUCCESS &&
+			    (s_resp[0] & MMC_OCR_POWERUP)) {
+				ok = 1;
+				break;
+			}
+			mdelay(5);
+		}
+		if (!ok) {
+			LOG("emmc: CMD1 no power-up\n");
+			return ERROR;
+		}
+	}
+
+	/* CMD2: all send CID. */
+	if (emmc_cmd(MMC_ALL_SEND_CID, 0, RSP_R2, 0, false, 0, 0, NULL,
+		     TMO_CMD) != SUCCESS)
+		return ERROR;
+	s_info.cid[0] = s_resp[0];
+	s_info.cid[1] = s_resp[1];
+	s_info.cid[2] = s_resp[2];
+	s_info.cid[3] = s_resp[3];
+
+	/* CMD3: set RCA. CMD7: select. */
+	if (emmc_cmd(MMC_SET_RELATIVE_ADDR, (uint32_t)s_info.rca << 16, RSP_R1,
+		     0, false, 0, 0, NULL, TMO_CMD) != SUCCESS)
+		return ERROR;
+	if (emmc_cmd(MMC_SELECT_CARD, (uint32_t)s_info.rca << 16, RSP_R1,
+		     0, false, 0, 0, NULL, TMO_CMD) != SUCCESS)
+		return ERROR;
+
+	/* CMD8: read EXT_CSD (512 bytes, single block) to learn capacity. */
+	if (emmc_cmd(MMC_SEND_EXT_CSD, 0, RSP_R1, TM_DMA_EN | TM_DIR_READ,
+		     true, 512, 1, ext_csd, TMO_DATA) != SUCCESS) {
+		LOG("emmc: EXT_CSD read failed\n");
+		return ERROR;
+	}
+	s_info.sec_count = (uint32_t)ext_csd[EXT_CSD_SEC_COUNT] |
+			   ((uint32_t)ext_csd[EXT_CSD_SEC_COUNT + 1] << 8) |
+			   ((uint32_t)ext_csd[EXT_CSD_SEC_COUNT + 2] << 16) |
+			   ((uint32_t)ext_csd[EXT_CSD_SEC_COUNT + 3] << 24);
+
+	/* CMD6: high-speed timing, then raise the bus clock. */
+	if (emmc_switch(EXT_CSD_HS_TIMING, EXT_CSD_HS_TIMING_HS) == SUCCESS)
+		s_info.hs = 1;
+	set_clk(EMMC_CLK_XFER);
+
+	/* CMD6: 8-bit bus, then switch the controller to match. */
+	if (emmc_switch(EXT_CSD_BUS_WIDTH, EXT_CSD_BUS_WIDTH_8) == SUCCESS) {
+		EMMC->HOST_CTL1 &= ~HC1_BUSWIDTH_4BIT;
+		EMMC->HOST_CTL1 |= HC1_BUSWIDTH_8BIT;
+		s_info.bus_width = 8;
+	} else {
+		s_info.bus_width = 1;
+	}
+
+	/* CMD16: block length 512. */
+	emmc_cmd(MMC_SET_BLOCKLEN, EMMC_BLOCK_SIZE, RSP_R1, 0, false, 0, 0,
+		 NULL, TMO_CMD);
+
+	/* We boot in the USER partition. */
+	s_cur_part = EMMC_PART_USER;
+	s_ready = true;
+
+	LOG("emmc: ready, %u sectors (%u MiB), %u-bit%s\n",
+	    s_info.sec_count, (uint32_t)(((uint64_t)s_info.sec_count * 512) >> 20),
+	    s_info.bus_width, s_info.hs ? " HS" : "");
+	return SUCCESS;
+}
+
+const emmc_info_t *emmc_get_info(void)
+{
+	return &s_info;
+}
+
+/* ----------------------------------------------------------- block I/O */
+
+static int rw(uint32_t partition, uint32_t lba, uint32_t count, void *buf,
+	      bool is_write)
+{
+	uint32_t cmd, tm;
+	int ret;
+
+	if (!s_ready || count == 0)
+		return ERROR;
+
+	if (select_partition(partition) != SUCCESS)
+		return ERROR;
+
+	if (count > 1) {
+		cmd = is_write ? MMC_WRITE_MULTIPLE_BLOCK : MMC_READ_MULTIPLE_BLOCK;
+		tm = TM_DMA_EN | TM_BLK_CNT_EN | TM_MULTIBLK | TM_AUTO_CMD12;
+	} else {
+		cmd = is_write ? MMC_WRITE_BLOCK : MMC_READ_SINGLE_BLOCK;
+		tm = TM_DMA_EN;
+	}
+	if (!is_write)
+		tm |= TM_DIR_READ;
+
+	ret = emmc_cmd(cmd, lba, RSP_R1, tm, true, EMMC_BLOCK_SIZE, count, buf,
+		       TMO_DATA);
+
+	/* Always restore USER so the next op has a known partition. */
+	if (partition != EMMC_PART_USER)
+		select_partition(EMMC_PART_USER);
+
+	return ret;
+}
+
+int emmc_read(uint32_t partition, uint32_t lba, uint32_t count, uint8_t *buf)
+{
+	return rw(partition, lba, count, buf, false);
+}
+
+int emmc_write(uint32_t partition, uint32_t lba, uint32_t count,
+	       const uint8_t *buf)
+{
+	return rw(partition, lba, count, (void *)buf, true);
+}
+
+int emmc_erase(uint32_t partition, uint32_t lba, uint32_t count)
+{
+	int ret = ERROR;
+
+	if (!s_ready || count == 0)
+		return ERROR;
+	if (select_partition(partition) != SUCCESS)
+		return ERROR;
+
+	/* CMD35 start, CMD36 end (inclusive last block), CMD38 erase. */
+	if (emmc_cmd(MMC_ERASE_GROUP_START, lba, RSP_R1, 0, false, 0, 0, NULL,
+		     TMO_CMD) != SUCCESS)
+		goto out;
+	if (emmc_cmd(MMC_ERASE_GROUP_END, lba + count - 1, RSP_R1, 0, false, 0,
+		     0, NULL, TMO_CMD) != SUCCESS)
+		goto out;
+	if (emmc_cmd(MMC_ERASE, 0, RSP_R1B, 0, false, 0, 0, NULL, TMO_BUSY)
+	    != SUCCESS)
+		goto out;
+	ret = wait_card_ready();
+
+out:
+	if (partition != EMMC_PART_USER)
+		select_partition(EMMC_PART_USER);
+	return ret;
+}
