@@ -58,6 +58,16 @@ enum {
 	DA_OP_READ_REG  = 0x08,  /* 32-bit MMIO peek (debug)        */
 	DA_OP_WRITE_REG = 0x09,  /* 32-bit MMIO poke (debug)        */
 	DA_OP_RESET     = 0x0A,  /* reboot to a selectable mode     */
+	DA_OP_INIT      = 0x0B,  /* initialize one peripheral (req: da_init_t) */
+};
+
+/* DA_OP_INIT request: which peripheral to bring up. Peripherals are brought up
+ * on demand (not at boot) so that a hang or fault in one is isolated to its own
+ * command and never prevents the DA from enumerating over USB. */
+typedef struct __attribute__((packed)) { uint32_t which; } da_init_t;
+enum {
+	DA_INIT_PLAT = 0,  /* clocks, PMIC rails, eMMC controller gate */
+	DA_INIT_EMMC = 1,  /* eMMC card identify + mode select         */
 };
 
 /* flags */

@@ -1,7 +1,8 @@
 /*
- * Spreadtrum eMMC controller: SDHCI "v40" register map (Host Version 4 mode,
- * SDMA with 64-bit addressing). Register facts from the BSP sdio_reg_r8p0.h;
- * layout and command encoding re-expressed here, no BSP code reused.
+ * Spreadtrum eMMC controller: SDHCI "v40" register map (Host Version 4 mode).
+ * Driven with PIO via the Buffer Data Port (the DMA master cannot reach iRAM).
+ * Register facts from the BSP sdio_reg_r8p0.h; layout and command encoding
+ * re-expressed here, no BSP code reused.
  */
 #ifndef __EMMC_REGS_H__
 #define __EMMC_REGS_H__
@@ -18,7 +19,7 @@ typedef struct {
 	volatile uint32_t RSP1;             /* 0x14 response [63:32]            */
 	volatile uint32_t RSP2;             /* 0x18 response [95:64]            */
 	volatile uint32_t RSP3;             /* 0x1C response [127:96]           */
-	volatile uint32_t BUFFER_PORT;      /* 0x20 PIO data port (unused)      */
+	volatile uint32_t BUFFER_PORT;      /* 0x20 PIO data port               */
 	volatile uint32_t PRESENT_STAT;     /* 0x24 present state               */
 	volatile uint32_t HOST_CTL1;        /* 0x28 host ctl1 / pwr / dma-sel   */
 	volatile uint32_t EMMC_CLK_CTRL;    /* 0x2C clk + timeout + soft reset  */

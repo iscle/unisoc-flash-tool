@@ -251,3 +251,9 @@ int da_reset(da_ctx *c, uint32_t mode)
 	da_reset_t r = { mode };
 	return da_transact(c, DA_OP_RESET, &r, sizeof(r), NULL, 0, NULL, NULL);
 }
+
+int da_init(da_ctx *c, uint32_t which)
+{
+	da_init_t r = { which };
+	return da_transact(c, DA_OP_INIT, &r, sizeof(r), NULL, 0, NULL, NULL);
+}

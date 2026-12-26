@@ -19,6 +19,7 @@
 #include "config.h"
 #include "common.h"
 #include "usb.h"
+#include "plat.h"
 #include "emmc.h"
 #include "log.h"
 
@@ -29,12 +30,7 @@
 
 static uint8_t rxbuf[DA_MAX_FRAME]  __attribute__((aligned(8)));
 static uint8_t txbuf[DA_MAX_FRAME]  __attribute__((aligned(8)));
-/* 4 KiB-aligned: the SDHCI SDMA engine on this controller only transfers when
- * the system address is aligned to the SDMA buffer boundary (4 KiB). An
- * unaligned buffer silently transfers nothing (address counter never advances,
- * no error). EXT_CSD worked only because its stack buffer happened to land on a
- * 4 KiB boundary. */
-static uint8_t dmabuf[DA_MAX_CHUNK] __attribute__((aligned(4096)));
+static uint8_t dmabuf[DA_MAX_CHUNK] __attribute__((aligned(64)));
 
 void proto_init(void)
 {
@@ -118,6 +114,36 @@ static void do_hello(uint16_t seq)
 
 	send_resp(seq, DA_OP_HELLO, DA_FLAG_RESP | DA_FLAG_LAST, NULL,
 		  sizeof(*hi));
+}
+
+/* Bring up one peripheral on demand. Each init is reached only by its own
+ * command, so a hang faults just this request (the DA stays enumerated and
+ * DUMP_LOG still works) and the host sees exactly which stage stalled. */
+static void do_init(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	const da_init_t *in = (const da_init_t *)payload;
+	int rc;
+
+	if (plen < sizeof(*in)) { send_nak(seq, DA_OP_INIT, DA_NAK_BAD_LENGTH); return; }
+
+	switch (in->which) {
+	case DA_INIT_PLAT:
+		LOG("proto: INIT plat begin\n");
+		plat_bringup();
+		LOG("proto: INIT plat done\n");
+		send_ack(seq, DA_OP_INIT);
+		break;
+	case DA_INIT_EMMC:
+		LOG("proto: INIT emmc begin\n");
+		rc = emmc_init();
+		LOG("proto: INIT emmc rc=%d\n", rc);
+		if (rc != SUCCESS) { send_nak(seq, DA_OP_INIT, DA_NAK_EMMC_ERR); return; }
+		send_ack(seq, DA_OP_INIT);
+		break;
+	default:
+		send_nak(seq, DA_OP_INIT, DA_NAK_BAD_ARG);
+		break;
+	}
 }
 
 static void do_read(uint16_t seq, const uint8_t *payload, uint32_t plen)
@@ -283,6 +309,7 @@ static void handle_frame(int n)
 	case DA_OP_READ_REG:  do_read_reg(seq, payload, length); break;
 	case DA_OP_WRITE_REG: do_write_reg(seq, payload, length); break;
 	case DA_OP_RESET:     do_reset(seq, payload, length); break;
+	case DA_OP_INIT:      do_init(seq, payload, length); break;
 	default:              send_nak(seq, op, DA_NAK_BAD_OPCODE); break;
 	}
 }

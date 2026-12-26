@@ -1,23 +1,21 @@
 /*
  * Download-agent payload entry (Unisoc/Spreadtrum, SoC selected at build time).
  *
- * Runs from on-chip iRAM, no DRAM. Order of bring-up:
+ * Runs from on-chip iRAM, no DRAM. Boot brings up ONLY the bare minimum:
  *   1. log ring              (so every later step is traceable via DUMP_LOG)
  *   2. USB device            (soft-connect; the host enumerates us)
- *   3. platform (ADI/PMIC/eMMC clocks, no DRAM)
- *   4. eMMC controller + card
- *   5. protocol dispatch loop (never returns)
+ *   3. protocol dispatch loop (never returns)
  *
- * A failure in platform/eMMC bring-up is NOT fatal: USB still comes up and the
- * dispatch loop still runs so the host can PING, DUMP_LOG and use READ_REG to
- * debug. eMMC commands then NAK with NOT_READY.
+ * Everything else -- the platform (ADI/PMIC/eMMC clocks) and the eMMC card --
+ * is brought up on demand via DA_OP_INIT commands, never at boot. That way a
+ * hang or fault while probing one peripheral is isolated to its own command:
+ * the DA still enumerates, PING/DUMP_LOG/READ_REG keep working, and the host
+ * can see exactly which init stalled. eMMC commands NAK until DA_INIT_EMMC ran.
  */
 #include "common.h"
 #include "config.h"
 #include "log.h"
 #include "usb.h"
-#include "plat.h"
-#include "emmc.h"
 #include "proto.h"
 
 int main(void)
@@ -28,11 +26,6 @@ int main(void)
 
 	if (usb_init() != SUCCESS)
 		LOG("main: usb_init failed\n");
-
-	plat_bringup();
-
-	if (emmc_init() != SUCCESS)
-		LOG("main: emmc_init failed (USB/debug still available)\n");
 
 	proto_init();
 	proto_run();            /* never returns */

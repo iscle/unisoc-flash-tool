@@ -1,11 +1,12 @@
 /*
  * eMMC driver for the Unisoc/Spreadtrum download agent.
  *
- * SDHCI "v40" in Host Version 4 mode with SDMA (single contiguous buffer,
- * physical address written to SYS_ADDR; no ADMA2 descriptor table, matching
- * the controller the BSP drives). The MMU and D-cache are left disabled by
- * boot.S, so data accesses are non-cacheable and the SDMA engine is coherent
- * with our iRAM buffers; dsb() barriers bracket each transfer.
+ * SDHCI "v40" in Host Version 4 mode, driven with PIO (the CPU moves every
+ * block through the Buffer Data Port). DMA is deliberately NOT used: this SoC's
+ * eMMC DMA master cannot reach on-chip iRAM -- an SDMA transfer completes but
+ * writes nothing to SRAM -- and this payload lives entirely in iRAM, so PIO is
+ * the only path that works without bringing up DRAM. USB2-HS framing is the
+ * real throughput limit anyway, so the PIO cost is largely hidden.
  *
  * The BSP driver is read-only; the WRITE (CMD24/25) and ERASE (CMD35/36/38)
  * paths and the RPMB partition selector here are our own, following the same
@@ -136,6 +137,48 @@ static int wait_done(uint32_t done_bit, uint32_t timeout_us)
 	return ERROR;
 }
 
+/* PIO data transfer: the CPU moves each block through the Buffer Data Port.
+ * This SoC's eMMC DMA master cannot reach on-chip iRAM (an SDMA read completes
+ * but writes nothing to SRAM), so DMA is not usable for a payload that lives in
+ * iRAM; PIO is the only path that works without bringing up DRAM. */
+static int pio_data(bool is_read, uint32_t bsize, uint32_t bcnt, void *buf,
+		    uint32_t timeout_us)
+{
+	uint32_t *p = (uint32_t *)buf;
+	uint32_t words = bsize / 4;
+	uint32_t ready = is_read ? INT_BUF_RD_RDY : INT_BUF_WR_RDY;
+	uint32_t b, w;
+
+	for (b = 0; b < bcnt; b++) {
+		uint32_t t = timeout_us;
+		for (;;) {
+			uint32_t s = EMMC->INT_STA;
+			if (s & (INT_ERR | INT_ERR_MASK)) {
+				LOG("emmc: pio int err sta=%08x\n", s);
+				EMMC->INT_STA = s;
+				return ERROR;
+			}
+			if (s & ready) {
+				EMMC->INT_STA = ready;   /* W1C */
+				break;
+			}
+			if (!t--) {
+				LOG("emmc: pio buffer timeout (blk %u)\n", b);
+				return ERROR;
+			}
+			udelay(1);
+		}
+		if (is_read)
+			for (w = 0; w < words; w++)
+				p[w] = EMMC->BUFFER_PORT;
+		else
+			for (w = 0; w < words; w++)
+				EMMC->BUFFER_PORT = p[w];
+		p += words;
+	}
+	return SUCCESS;
+}
+
 static int emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp, uint32_t tm,
 		    bool data, uint32_t bsize, uint32_t bcnt, void *buf,
 		    uint32_t timeout_us)
@@ -146,32 +189,34 @@ static int emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp, uint32_t tm,
 	EMMC->INT_STA = 0xffffffffu;        /* clear stale status */
 
 	if (data) {
-		dsb();
-		EMMC->SYS_ADDR_L = (uint32_t)(uintptr_t)buf;
-		EMMC->SYS_ADDR_H = 0;           /* iRAM is below 4 GiB */
-		/* Match the BSP chipram SPL exactly: 32-bit block count at 0x00,
-		 * and the legacy 16-bit block count mirrored into BLK_SIZE[31:16]
-		 * with the SDMA buffer boundary field cleared to 0 (4 KiB). */
-		EMMC->DMA_BLK_COUNT = bcnt;
-		EMMC->DMA_BLK_SIZE = (bcnt << 16) | (bsize & 0xFFFu);
+		EMMC->DMA_BLK_SIZE = bsize & 0xFFFu;   /* transfer block size   */
+		EMMC->DMA_BLK_COUNT = bcnt;            /* V4 32-bit block count */
 	}
 
 	EMMC->CMD_ARGUMENT = arg;
 
-	cmdreg = CMD_INDEX(idx) | resp | tm | (data ? CMD_DATA_PRESENT : 0);
+	/* PIO only: never set TM_DMA_EN (the DMA master cannot reach iRAM).
+	 * Block Count Enable is required for the V4 32-bit block-count register
+	 * to be honoured; without it the controller runs a 0-block transfer. */
+	tm &= ~TM_DMA_EN;
+	cmdreg = CMD_INDEX(idx) | resp | tm |
+		 (data ? (CMD_DATA_PRESENT | TM_BLK_CNT_EN) : 0);
 	EMMC->CMD_TRANSMODE = cmdreg;
 
-	done_bit = (data || resp == RSP_R1B) ? INT_XFER_COMPLETE
+	if (data) {
+		ret = pio_data(tm & TM_DIR_READ, bsize, bcnt, buf, timeout_us);
+		if (ret == SUCCESS)
+			ret = wait_done(INT_XFER_COMPLETE, timeout_us);
+	} else {
+		done_bit = (resp == RSP_R1B) ? INT_XFER_COMPLETE
 					     : INT_CMD_COMPLETE;
-	ret = wait_done(done_bit, timeout_us);
+		ret = wait_done(done_bit, timeout_us);
+	}
 
 	s_resp[0] = EMMC->RSP0;
 	s_resp[1] = EMMC->RSP1;
 	s_resp[2] = EMMC->RSP2;
 	s_resp[3] = EMMC->RSP3;
-
-	if (data)
-		dsb();
 
 	reset_cmd_dat();
 	return ret;

@@ -89,6 +89,7 @@ static void usage(void)
 "  stage <payload.bin> [addr]        upload to iRAM but do NOT run (debug)\n"
 "  peek <addr> <len> [-o file]       read device memory (BSL_CMD_READ_FLASH, debug)\n\n"
 "Agent (stage 1, payload running):\n"
+"  init  [plat|emmc|all]             bring up a peripheral on demand (default all)\n"
 "  info                              HELLO: chip/eMMC info, max chunk\n"
 "  ping                              liveness check\n"
 "  gpt                               read + print the GPT\n"
@@ -458,9 +459,42 @@ static int cmd_reset(da_ctx *c, int argc, char **argv)
 	return 0;
 }
 
+/* Bring up a peripheral on the running DA. Peripherals are NOT initialized at
+ * boot; each is probed only by this command, so a hang or fault is isolated to
+ * the init that triggered it (the DA stays enumerated; use pull-log to see how
+ * far a failing init got). Order matters: `plat` before `emmc`. */
+static int cmd_init(da_ctx *c, int argc, char **argv)
+{
+	static const struct { const char *name; uint32_t which; } tbl[] = {
+		{ "plat", DA_INIT_PLAT }, { "emmc", DA_INIT_EMMC },
+	};
+	const char *what = (argc >= 1) ? argv[0] : "all";
+	int all = !strcmp(what, "all");
+	size_t i;
+	int any = 0;
+
+	for (i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+		if (!all && strcmp(what, tbl[i].name))
+			continue;
+		any = 1;
+		printf("init %-4s ... ", tbl[i].name);
+		fflush(stdout);
+		int rc = da_init(c, tbl[i].which);
+		printf("%s\n", rc == DA_OK ? "ok" : "FAILED");
+		if (rc != DA_OK)
+			return 1;
+	}
+	if (!any) {
+		fprintf(stderr, "init: unknown target '%s' (use: plat | emmc | all)\n", what);
+		return 2;
+	}
+	return 0;
+}
+
 /* dispatch a stage-1 command given an already-connected context */
 static int run_agent_cmd(da_ctx *c, const char *cmd, int argc, char **argv)
 {
+	if (!strcmp(cmd, "init"))       return cmd_init(c, argc, argv);
 	if (!strcmp(cmd, "info"))       return cmd_info(c);
 	if (!strcmp(cmd, "ping"))       return da_ping(c) == DA_OK ? (printf("pong\n"), 0) : 1;
 	if (!strcmp(cmd, "gpt"))        return cmd_gpt(c);
