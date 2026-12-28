@@ -45,18 +45,43 @@ static inline void clrbits32(uintptr_t a, uint32_t m)  { REG32(a) &= ~m; }
 #define isb() __asm__ volatile("isb"    ::: "memory")
 
 /*
- * Busy-delay loops. These are deliberately rough (no timer dependency so the
- * payload stays self-contained). They are calibrated conservatively for the
- * A53 running at a few hundred MHz: the loop body is a volatile decrement that
- * the compiler cannot elide, ~2-4 cycles each. Over-delaying is harmless here;
- * under-delaying is guarded everywhere by explicit status polls with their own
- * timeouts, so timing is never load-bearing for correctness.
+ * Delays run off the ARM architected timer (CNTPCT_EL0), a fixed-frequency
+ * counter that ticks at a KNOWN rate (CNTFRQ_EL0) independent of the CPU core
+ * clock. The BootROM leaves the core clock unconfigured, so a cycle-counted
+ * busy loop would be wildly miscalibrated; the architected timer makes every
+ * delay and every status-poll timeout real wall-clock time regardless of core
+ * speed. CNTFRQ is programmed by early firmware (typically 26 MHz here); if it
+ * reads implausibly we fall back to a conservative cycle-counted busy loop.
  */
+static inline uint64_t arch_timer_cnt(void)
+{
+	uint64_t v;
+	__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(v) :: "memory");
+	return v;
+}
+
+static inline uint32_t arch_timer_hz(void)
+{
+	uint64_t v;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return (uint32_t)v;
+}
+
 static inline void udelay(uint32_t us)
 {
-	volatile uint32_t n = us * 200u;
-	while (n--)
-		__asm__ volatile("" ::: "memory");
+	uint32_t hz = arch_timer_hz();
+
+	if (hz >= 1000000u && hz <= 200000000u) {
+		uint64_t start = arch_timer_cnt();
+		uint64_t ticks = ((uint64_t)us * hz) / 1000000u;
+		while ((arch_timer_cnt() - start) < ticks)
+			;
+	} else {
+		/* Fallback: conservative cycle-counted loop (~few hundred MHz). */
+		volatile uint32_t n = us * 200u;
+		while (n--)
+			__asm__ volatile("" ::: "memory");
+	}
 }
 
 static inline void mdelay(uint32_t ms)

@@ -15,6 +15,7 @@
 #include "common.h"
 #include "log.h"
 #include "plat.h"       /* usb_phy_init() */
+#include "cache.h"
 
 /* enum_speed semantics match the BSP: 0 = High-Speed, 1 = Full-Speed. */
 static int      s_fs;          /* 0 = HS (512), 1 = FS (64) */
@@ -221,10 +222,15 @@ static void build_node(uint8_t *node, const void *buf, uint32_t blk_len)
 {
 	memset(node, 0, DMA_NODE_SIZE);
 	*(volatile uint32_t *)(node + 0) = (uint32_t)(uintptr_t)buf;
-	*(volatile uint16_t *)(node + 4) = 32;                 /* frag_len */
+	/* frag_len is the USB packet fragment the DMA emits per transaction;
+	 * it must equal the endpoint max packet (512 on HS) or the engine sends
+	 * tiny packets -- 32 here throttled bulk to ~16 USB packets/KB and capped
+	 * throughput near 0.85 MB/s. Track maxp() so FS (64) still works. */
+	*(volatile uint16_t *)(node + 4) = (uint16_t)maxp();   /* frag_len */
 	*(volatile uint16_t *)(node + 6) = (uint16_t)blk_len;  /* blk_len  */
 	node[8] = 0x05;                                        /* ioc | list_end */
 	dsb();
+	dcache_clean(node, DMA_NODE_SIZE);   /* DMA engine reads the node from RAM */
 }
 
 int usb_send(const uint8_t *buf, uint32_t len)
@@ -234,6 +240,7 @@ int usb_send(const uint8_t *buf, uint32_t len)
 	if (!s_configured)
 		return ERROR;
 
+	dcache_clean(buf, len);          /* commit payload for the TX DMA to read */
 	build_node(s_node_tx, buf, len);
 	MUSB_W(MUSB_DMA_CHN_INTR(USB_DMA_CH_TX)) |= DMA_INTR_EN_TX;
 	MUSB_W(MUSB_DMA_CHN_LLIST_PTR(USB_DMA_CH_TX)) = (uint32_t)(uintptr_t)s_node_tx;
@@ -254,6 +261,7 @@ int usb_send(const uint8_t *buf, uint32_t len)
 
 static void rx_arm(uint8_t *buf, uint32_t maxlen)
 {
+	dcache_clean_inval(buf, maxlen);   /* clear stale lines before RX DMA fills it */
 	build_node(s_node_rx, buf, maxlen);
 	MUSB_W(MUSB_DMA_CHN_INTR(USB_DMA_CH_RX)) |= DMA_INTR_EN_RX;
 	MUSB_W(MUSB_DMA_CHN_LLIST_PTR(USB_DMA_CH_RX)) = (uint32_t)(uintptr_t)s_node_rx;
@@ -282,6 +290,7 @@ int usb_recv(uint8_t *buf, uint32_t maxlen, uint32_t timeout_us)
 			MUSB_W(MUSB_DMA_CHN_INTR(USB_DMA_CH_RX)) |= DMA_INTR_CLR_RX;
 			s_rx_armed = 0;
 			dsb();
+			dcache_inval(buf, got);   /* CPU now reads the DMA'd request */
 			return (int)got;
 		}
 		udelay(1);

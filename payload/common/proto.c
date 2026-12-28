@@ -28,9 +28,25 @@
  * device waits forever for the host, in timeout-bounded slices. */
 #define RX_SLICE_US   200000u   /* 200 ms */
 
-static uint8_t rxbuf[DA_MAX_FRAME]  __attribute__((aligned(8)));
-static uint8_t txbuf[DA_MAX_FRAME]  __attribute__((aligned(8)));
-static uint8_t dmabuf[DA_MAX_CHUNK] __attribute__((aligned(64)));
+/* One shared frame buffer. The protocol is strict request/response, so a large
+ * payload is only ever inbound (WRITE) or outbound (READ), never both at once:
+ * sharing one buffer (instead of separate rxbuf+txbuf) frees ~half the high
+ * iRAM, which is what lets the chunk grow to 18 KiB. Handlers that reuse the
+ * buffer for their response first copy any request fields they still need. */
+static uint8_t iobuf[DA_MAX_FRAME]  __attribute__((aligned(64)));
+static uint8_t *const rxbuf = iobuf;
+static uint8_t *const txbuf = iobuf;
+
+/*
+ * The eMMC SDMA master can only reach the LOW iRAM window (verified on
+ * hardware: block-DMA writes below 0x5000 land, 0x5000+ never do). The DA image
+ * itself loads at 0x5000, so its .bss -- and an ordinary dmabuf array -- sits
+ * in the unreachable region and every read comes back as stale zeros. Pin the
+ * block-transfer buffer at a fixed 4 KiB-aligned address inside the reachable
+ * window instead. 0x1000..0x5000 is free once the BootROM has handed off.
+ */
+#define DMABUF_ADDR   0x1000u
+static uint8_t *const dmabuf = (uint8_t *)(uintptr_t)DMABUF_ADDR;
 
 void proto_init(void)
 {
@@ -146,41 +162,69 @@ static void do_init(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	}
 }
 
+/* Largest eMMC block count per SDMA transfer through the low dmabuf. */
+#define STAGE_BLOCKS  (DA_EMMC_STAGE / EMMC_BLOCK_SIZE)
+
 static void do_read(uint16_t seq, const uint8_t *payload, uint32_t plen)
 {
-	const da_io_t *io = (const da_io_t *)payload;
-	uint32_t bytes;
+	da_io_t io;                 /* copied out: the response reuses this buffer */
+	uint32_t bytes, done;
+	uint8_t *dst;
 
 	if (plen < sizeof(da_io_t)) { send_nak(seq, DA_OP_READ, DA_NAK_BAD_LENGTH); return; }
-	if (io->count == 0 || io->count * EMMC_BLOCK_SIZE > DA_MAX_CHUNK) {
+	io = *(const da_io_t *)payload;
+	if (io.count == 0 || io.count * EMMC_BLOCK_SIZE > DA_MAX_CHUNK) {
 		send_nak(seq, DA_OP_READ, DA_NAK_BAD_ARG); return;
 	}
-	bytes = io->count * EMMC_BLOCK_SIZE;
+	bytes = io.count * EMMC_BLOCK_SIZE;
+	dst = txbuf + DA_HDR_SIZE;
 
-	if (emmc_read(io->partition, io->lba, io->count, dmabuf) != SUCCESS) {
-		send_nak(seq, DA_OP_READ, DA_NAK_EMMC_ERR); return;
+	/* Fill the USB payload with staging-size eMMC reads: the SDMA master only
+	 * reaches dmabuf in the low window, so each transfer is capped to
+	 * STAGE_BLOCKS and copied up into the outbound buffer (cached now). */
+	for (done = 0; done < io.count; ) {
+		uint32_t n = io.count - done;
+
+		if (n > STAGE_BLOCKS)
+			n = STAGE_BLOCKS;
+		if (emmc_read(io.partition, io.lba + done, n, dmabuf) != SUCCESS) {
+			send_nak(seq, DA_OP_READ, DA_NAK_EMMC_ERR); return;
+		}
+		memcpy(dst + (size_t)done * EMMC_BLOCK_SIZE, dmabuf,
+		       (size_t)n * EMMC_BLOCK_SIZE);
+		done += n;
 	}
-	memcpy(txbuf + DA_HDR_SIZE, dmabuf, bytes);
 	send_resp(seq, DA_OP_READ, DA_FLAG_RESP | DA_FLAG_LAST, NULL, bytes);
 }
 
 static void do_write(uint16_t seq, const uint8_t *payload, uint32_t plen)
 {
-	const da_io_t *io = (const da_io_t *)payload;
-	uint32_t bytes;
+	da_io_t io;
+	uint32_t bytes, done;
+	const uint8_t *src;
 
 	if (plen < sizeof(da_io_t)) { send_nak(seq, DA_OP_WRITE, DA_NAK_BAD_LENGTH); return; }
-	if (io->count == 0 || io->count * EMMC_BLOCK_SIZE > DA_MAX_CHUNK) {
+	io = *(const da_io_t *)payload;
+	if (io.count == 0 || io.count * EMMC_BLOCK_SIZE > DA_MAX_CHUNK) {
 		send_nak(seq, DA_OP_WRITE, DA_NAK_BAD_ARG); return;
 	}
-	bytes = io->count * EMMC_BLOCK_SIZE;
+	bytes = io.count * EMMC_BLOCK_SIZE;
 	if (plen < sizeof(da_io_t) + bytes) {
 		send_nak(seq, DA_OP_WRITE, DA_NAK_TRUNCATED); return;
 	}
+	src = payload + sizeof(da_io_t);   /* stays valid: ack is built only after */
 
-	memcpy(dmabuf, payload + sizeof(da_io_t), bytes);
-	if (emmc_write(io->partition, io->lba, io->count, dmabuf) != SUCCESS) {
-		send_nak(seq, DA_OP_WRITE, DA_NAK_EMMC_ERR); return;
+	for (done = 0; done < io.count; ) {
+		uint32_t n = io.count - done;
+
+		if (n > STAGE_BLOCKS)
+			n = STAGE_BLOCKS;
+		memcpy(dmabuf, src + (size_t)done * EMMC_BLOCK_SIZE,
+		       (size_t)n * EMMC_BLOCK_SIZE);
+		if (emmc_write(io.partition, io.lba + done, n, dmabuf) != SUCCESS) {
+			send_nak(seq, DA_OP_WRITE, DA_NAK_EMMC_ERR); return;
+		}
+		done += n;
 	}
 	send_ack(seq, DA_OP_WRITE);
 }

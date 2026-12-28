@@ -35,6 +35,7 @@ BUILD_DIR   = build/$(SOC)
 ASM_SRCS = common/boot.S
 C_SRCS   = common/main.c common/log.c common/uart.c \
            common/emmc.c common/usb.c common/proto.c common/adi.c \
+           common/mmu.c \
            $(SOC_DIR)/plat.c
 
 OBJS = $(BUILD_DIR)/boot.o \

@@ -17,12 +17,19 @@
 #include "log.h"
 #include "usb.h"
 #include "proto.h"
+#include "cache.h"
 
 int main(void)
 {
 	log_init();
 	LOG("=== unisoc download agent [%s], load=%p ===\n",
 	    SOC_NAME, (void *)(uintptr_t)DA_LOAD_ADDRESS);
+	LOG("timer: cntfrq=%u Hz (delays use arch timer)\n", arch_timer_hz());
+
+	/* Turn on the MMU + D-cache so the per-byte read/write path runs cached.
+	 * All MMIO is mapped Device, so the on-demand peripheral bring-up below is
+	 * unaffected; DMA buffers get explicit cache maintenance at hand-off. */
+	mmu_enable();
 
 	if (usb_init() != SUCCESS)
 		LOG("main: usb_init failed\n");

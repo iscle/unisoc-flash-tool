@@ -18,6 +18,83 @@
 #include "emmc_regs.h"
 #include "log.h"
 
+/* ---------------------------------------------------------- CPU boost */
+/*
+ * The BootROM leaves the CA53 on twpll-512m, but in download mode TWPLL runs
+ * slow so the core is only ~38 MHz -- and it runs cacheless, so every memcpy/
+ * CRC byte costs ~10-cycle iRAM accesses and bulk transfers stall at ~0.85 MB/s.
+ * The BSP runs the core from MPLL (SEL=3). MPLL lives in the analog G4 PHY,
+ * which the DA must first make reachable (ANLG_EB/ANLG_APB_EB) and power up
+ * (clear MPLL_PD in BOTH the AON_APB power reg and the analog-PHY-top reg).
+ * We then program MPLL to a conservative 400 MHz (safe at the BootROM's core
+ * voltage, ~10x the current clock), wait for lock, and switch. Lock is polled
+ * with a timeout and SEL is only moved if it locked, so this can never wedge.
+ * All register facts from the SharkLE BSP (aon_apb.h / anlg_phy_g4.h /
+ * anlg_phy_top.h / ap_ahb.h); no BSP code reused.
+ */
+#define AON_APB_APB_EB2     0x402E00B0u   /* [11]=ANLG_EB [13]=ANLG_APB_EB    */
+#define AON_APB_PWR_CTRL    0x402E0024u   /* [4]=MPLL_PD (system)             */
+#define AON_APB_MPLL_CFG1   0x402E0044u   /* [21]=MPLL_LOCK_DONE (status)     */
+#define ANLG_TOP_CTRL_1     0x403E000Cu   /* [0]=MPLL_PD (analog PHY)         */
+#define G4_MPLL_CTRL0       0x403F0000u   /* [7:6]=IBIAS [2]=SDM_EN [0]=DIV_S */
+#define G4_MPLL_CTRL1       0x403F0004u   /* [29:23]=NINT [22:0]=KINT         */
+#define CA53_CKG_SEL_CFG    0x20E00054u   /* [2:0]=MCU clk sel (3=mpll)       */
+#define MPLL_REFIN_MHZ      26u
+#define CPU_BOOST_MHZ       988u   /* MPLL NINT=38; core = MPLL/4 ~= 247 MHz    */
+#define CPU_MPLL_DIV        4u     /* fixed MPLL->CA53 divider (verified live)  */
+
+static void plat_cpu_boost(void)
+{
+	uint32_t nint, kint, c0, rb_nint, real_mhz;
+	int i, locked = 0;
+
+	/* 1) make the analog PHY APB reachable. */
+	setbits32((unsigned long)AON_APB_APB_EB2, (1u << 11) | (1u << 13));
+	/* 2) power MPLL up: clear PD in both the AON power reg and the PHY top. */
+	clrbits32((unsigned long)AON_APB_PWR_CTRL, (1u << 4));
+	clrbits32((unsigned long)ANLG_TOP_CTRL_1, (1u << 0));
+	udelay(50);
+
+	/* 3) program MPLL = REFIN*(NINT + KINT/2^23). */
+	nint = CPU_BOOST_MHZ / MPLL_REFIN_MHZ;
+	kint = (uint32_t)(((uint64_t)(CPU_BOOST_MHZ - nint * MPLL_REFIN_MHZ)
+			   << 23) / MPLL_REFIN_MHZ);
+	c0 = readl((unsigned long)G4_MPLL_CTRL0);
+	c0 |= (1u << 2) | (1u << 0);                               /* SDM_EN|DIV_S */
+	c0 = (c0 & ~(3u << 6)) | (1u << 6);                        /* IBIAS=1      */
+	writel(c0, (unsigned long)G4_MPLL_CTRL0);
+	writel(((nint & 0x7Fu) << 23) | (kint & 0x7FFFFFu),
+	       (unsigned long)G4_MPLL_CTRL1);
+
+	/* 4) wait for lock (status in AON_APB_MPLL_CFG1[21]); ~2 ms cap. */
+	for (i = 0; i < 2000; i++) {
+		if (readl((unsigned long)AON_APB_MPLL_CFG1) & (1u << 21)) {
+			locked = 1;
+			break;
+		}
+		udelay(1);
+	}
+
+	/* 5) read the NINT that actually stuck and switch the core to MPLL ONLY
+	 *    if it locked AND the resulting CORE clock (MPLL/4) lands in the
+	 *    voltage-safe window. NINT=38 -> ~247 MHz is validated safe at the
+	 *    BootROM's stock vddcpu; a failed reprogram (NINT still high => ~1 GHz)
+	 *    computes out of range and leaves us on TWPLL rather than crash, so
+	 *    this routine cannot wedge the device regardless of what stuck. */
+	rb_nint  = (readl((unsigned long)G4_MPLL_CTRL1) >> 23) & 0x7Fu;
+	real_mhz = (MPLL_REFIN_MHZ * rb_nint) / CPU_MPLL_DIV;
+
+	if (locked && real_mhz >= 60u && real_mhz <= 300u) {
+		writel(3u, (unsigned long)CA53_CKG_SEL_CFG);
+		udelay(10);
+		LOG("cpu: core -> MPLL/%u ~%u MHz (nint=%u)\n",
+		    CPU_MPLL_DIV, real_mhz, rb_nint);
+	} else {
+		LOG("cpu: stay TWPLL (lock=%d core~%u MHz out of range)\n",
+		    locked, real_mhz);
+	}
+}
+
 /* ------------------------------------------------------------------ ADI */
 
 void adi_init(void)
@@ -77,6 +154,9 @@ void plat_bringup(void)
 	clrbits32(REG_AP_AHB_RST, BIT_AP_AHB_EMMC_SOFT_RST);
 	writel(EMMC_CLK_SRC_384M, REG_AP_CLK_EMMC_2X);
 	LOG("plat: emmc clocks enabled (384MHz 2x src)\n");
+
+	/* 4) boost the CA53 from ~38 MHz (TWPLL) to 400 MHz (MPLL). Lock-safe. */
+	plat_cpu_boost();
 }
 
 /* -------------------------------------------------------------- USB PHY */

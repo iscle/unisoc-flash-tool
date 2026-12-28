@@ -76,6 +76,36 @@ stack_setup:
 	dsb	sy
 	isb
 
+	/*
+	 * Enable the instruction cache. With the MMU disabled, SCTLR.I=1 still
+	 * makes instruction fetches cacheable, so the hot per-byte loops (CRC,
+	 * memcpy, poll loops) stop refetching from ~10-cycle iRAM every pass.
+	 * Invalidate first to drop any stale lines from before the payload load.
+	 * EL-agnostic. D-cache is left off (needs the MMU). Clobbers x9/x10.
+	 */
+	ic	iallu
+	dsb	sy
+	isb
+	mrs	x9, CurrentEL
+	lsr	x9, x9, #2
+	and	x9, x9, #3
+	cmp	x9, #3
+	b.eq	3f
+	cmp	x9, #2
+	b.eq	4f
+	mrs	x10, SCTLR_EL1
+	orr	x10, x10, #(1 << 12)
+	msr	SCTLR_EL1, x10
+	b	5f
+3:	mrs	x10, SCTLR_EL3
+	orr	x10, x10, #(1 << 12)
+	msr	SCTLR_EL3, x10
+	b	5f
+4:	mrs	x10, SCTLR_EL2
+	orr	x10, x10, #(1 << 12)
+	msr	SCTLR_EL2, x10
+5:	isb
+
 	bl	main
 
 	/* main() must never return; if it does, sit in a safe spin. */

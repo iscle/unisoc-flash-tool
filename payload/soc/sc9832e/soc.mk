@@ -11,4 +11,4 @@
 # least 0x5000..0xE664 is usable download/execute space.
 DA_LOAD_ADDRESS ?= 0x5000
 DA_IRAM_END     ?= 0x10000
-DA_STACK_SIZE   ?= 0x2000
+DA_STACK_SIZE   ?= 0x1000

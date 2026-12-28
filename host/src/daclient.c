@@ -5,7 +5,11 @@
 #include <stdlib.h>
 
 #define DA_TIMEOUT    5000   /* ms per bulk transfer */
-#define TXBUF_SIZE    (DA_HDR_SIZE + 16 + 8192 + DA_CRC32_SIZE + 64)
+/* Must hold the largest frame the DA will ever send/accept (its reported
+ * max_chunk payload + header + da_io_t + CRC). Sized generously so a larger DA
+ * chunk needs no host rebuild; the host still clamps requests to the chunk the
+ * DA advertises in HELLO. */
+#define TXBUF_SIZE    (DA_HDR_SIZE + 16 + 65536 + DA_CRC32_SIZE + 64)
 
 static uint8_t s_tx[TXBUF_SIZE];
 static uint8_t s_rx[TXBUF_SIZE];

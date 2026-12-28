@@ -1,12 +1,19 @@
 /*
  * eMMC driver for the Unisoc/Spreadtrum download agent.
  *
- * SDHCI "v40" in Host Version 4 mode, driven with PIO (the CPU moves every
- * block through the Buffer Data Port). DMA is deliberately NOT used: this SoC's
- * eMMC DMA master cannot reach on-chip iRAM -- an SDMA transfer completes but
- * writes nothing to SRAM -- and this payload lives entirely in iRAM, so PIO is
- * the only path that works without bringing up DRAM. USB2-HS framing is the
- * real throughput limit anyway, so the PIO cost is largely hidden.
+ * SDHCI "v40" in Host Version 4 mode, SDMA with 64-bit addressing. This
+ * controller is DMA-only: the Transfer Mode DMA-Enable bit reads back as 1 even
+ * when written 0, so the Buffer Data Port (PIO) path is never taken by the
+ * hardware. Every data command therefore programs the SDMA system address
+ * (ADMA2 addr register, used as the SDMA address in Host Version 4 mode) to the
+ * caller's buffer before issuing.
+ *
+ * IMPORTANT: the eMMC SDMA master can only reach the LOW iRAM window (verified
+ * on real SC9832E hardware -- block-DMA writes below 0x5000 land, writes at
+ * 0x5000+ are silently dropped). The DA image loads at 0x5000, so every buffer
+ * handed to a data command MUST live in the reachable window below it (the
+ * block dmabuf and the EXT_CSD scratch are pinned there). A buffer at 0x5000+
+ * completes with Transfer Complete but no data ever appears -- stale zeros.
  *
  * The BSP driver is read-only; the WRITE (CMD24/25) and ERASE (CMD35/36/38)
  * paths and the RPMB partition selector here are our own, following the same
@@ -14,6 +21,7 @@
  */
 #include "emmc.h"
 #include "emmc_regs.h"
+#include "cache.h"
 #include "common.h"
 #include "log.h"
 
@@ -137,48 +145,6 @@ static int wait_done(uint32_t done_bit, uint32_t timeout_us)
 	return ERROR;
 }
 
-/* PIO data transfer: the CPU moves each block through the Buffer Data Port.
- * This SoC's eMMC DMA master cannot reach on-chip iRAM (an SDMA read completes
- * but writes nothing to SRAM), so DMA is not usable for a payload that lives in
- * iRAM; PIO is the only path that works without bringing up DRAM. */
-static int pio_data(bool is_read, uint32_t bsize, uint32_t bcnt, void *buf,
-		    uint32_t timeout_us)
-{
-	uint32_t *p = (uint32_t *)buf;
-	uint32_t words = bsize / 4;
-	uint32_t ready = is_read ? INT_BUF_RD_RDY : INT_BUF_WR_RDY;
-	uint32_t b, w;
-
-	for (b = 0; b < bcnt; b++) {
-		uint32_t t = timeout_us;
-		for (;;) {
-			uint32_t s = EMMC->INT_STA;
-			if (s & (INT_ERR | INT_ERR_MASK)) {
-				LOG("emmc: pio int err sta=%08x\n", s);
-				EMMC->INT_STA = s;
-				return ERROR;
-			}
-			if (s & ready) {
-				EMMC->INT_STA = ready;   /* W1C */
-				break;
-			}
-			if (!t--) {
-				LOG("emmc: pio buffer timeout (blk %u)\n", b);
-				return ERROR;
-			}
-			udelay(1);
-		}
-		if (is_read)
-			for (w = 0; w < words; w++)
-				p[w] = EMMC->BUFFER_PORT;
-		else
-			for (w = 0; w < words; w++)
-				EMMC->BUFFER_PORT = p[w];
-		p += words;
-	}
-	return SUCCESS;
-}
-
 static int emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp, uint32_t tm,
 		    bool data, uint32_t bsize, uint32_t bcnt, void *buf,
 		    uint32_t timeout_us)
@@ -189,24 +155,45 @@ static int emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp, uint32_t tm,
 	EMMC->INT_STA = 0xffffffffu;        /* clear stale status */
 
 	if (data) {
-		EMMC->DMA_BLK_SIZE = bsize & 0xFFFu;   /* transfer block size   */
+		uint64_t pa = (uint64_t)(uintptr_t)buf;
+		uint32_t dlen = bsize * bcnt;
+
+		/* DMA is not cache-coherent: hand the buffer off via RAM. A read
+		 * (DMA writes buf) needs stale lines dropped first; a write (DMA
+		 * reads buf) needs the CPU's data committed to RAM. */
+		if (tm & TM_DIR_READ)
+			dcache_clean_inval(buf, dlen);
+		else
+			dcache_clean(buf, dlen);
+
+		/* SDMA system address (Host Version 4: in the ADMA2 addr regs).
+		 * The high word is written last; it arms the engine. */
+		EMMC->SYS_ADDR_L = (uint32_t)(pa & 0xffffffffu);
+		EMMC->SYS_ADDR_H = (uint32_t)(pa >> 32);
+		/* Block size [11:0] plus a 16 KiB SDMA buffer boundary in [14:12]
+		 * (encoding 2). Every buffer sits in the low window 0x1000..0x5000
+		 * and no single chunk exceeds 12 KiB, so a transfer never crosses a
+		 * 16 KiB boundary -- no DMA-boundary interrupt servicing needed. */
+		EMMC->DMA_BLK_SIZE = (bsize & 0xFFFu) | (2u << 12);
 		EMMC->DMA_BLK_COUNT = bcnt;            /* V4 32-bit block count */
 	}
 
 	EMMC->CMD_ARGUMENT = arg;
 
-	/* PIO only: never set TM_DMA_EN (the DMA master cannot reach iRAM).
-	 * Block Count Enable is required for the V4 32-bit block-count register
-	 * to be honoured; without it the controller runs a 0-block transfer. */
-	tm &= ~TM_DMA_EN;
+	/* DMA-only controller: tm carries TM_DMA_EN for data commands. The
+	 * caller sets the direction/multi/block-count flags per command, exactly
+	 * as the BSP's command table does: single-block reads use DMA|READ with
+	 * NO Block Count Enable (setting it without Multi-Block makes this
+	 * controller run a 0-block transfer); multi-block adds BLK_CNT_EN|MULTI. */
 	cmdreg = CMD_INDEX(idx) | resp | tm |
-		 (data ? (CMD_DATA_PRESENT | TM_BLK_CNT_EN) : 0);
+		 (data ? CMD_DATA_PRESENT : 0);
 	EMMC->CMD_TRANSMODE = cmdreg;
 
 	if (data) {
-		ret = pio_data(tm & TM_DIR_READ, bsize, bcnt, buf, timeout_us);
-		if (ret == SUCCESS)
-			ret = wait_done(INT_XFER_COMPLETE, timeout_us);
+		ret = wait_done(INT_XFER_COMPLETE, timeout_us);
+		dsb();          /* order the DMA writes before the CPU reads buf */
+		if (tm & TM_DIR_READ)   /* drop stale cache so the CPU sees RAM */
+			dcache_inval(buf, bsize * bcnt);
 	} else {
 		done_bit = (resp == RSP_R1B) ? INT_XFER_COMPLETE
 					     : INT_CMD_COMPLETE;
@@ -273,7 +260,12 @@ static int select_partition(uint32_t partition)
 
 int emmc_init(void)
 {
-	uint8_t ext_csd[512] __attribute__((aligned(8)));
+	/* EXT_CSD is a 512-byte DMA read, so its buffer must sit in the
+	 * SDMA-reachable low iRAM window (see the dmabuf note in proto.c) -- a
+	 * stack buffer at 0x5000+ is not reachable by the eMMC DMA master and
+	 * would read back as stale zeros. 0x4000 is inside that window and clear
+	 * of the 8 KiB block dmabuf (0x1000..0x3000). */
+	uint8_t *const ext_csd = (uint8_t *)(uintptr_t)0x4000u;
 
 	s_ready = false;
 	s_cur_part = 0xffffffffu;

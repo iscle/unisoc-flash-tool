@@ -29,20 +29,41 @@
 #define DA_IRAM_END         0x10000u
 #endif
 #ifndef DA_STACK_SIZE
-#define DA_STACK_SIZE       0x2000u      /* 8 KiB */
+#define DA_STACK_SIZE       0x1000u      /* 4 KiB (shallow calls; frees iRAM for the 18 KiB frame buffer) */
 #endif
 
 /* ---- Protocol / DMA buffer sizes (SoC-specific override) -------------- *
- * iRAM here is tight, so override config.h's larger ideal defaults with sizes
- * that keep the whole payload inside the proven 0x5000..0xE664 window. 2 KiB =
- * 4 eMMC blocks per chunk. USB2-HS framing is the real throughput limit; a
- * bigger chunk is a future optimization once the true iRAM top is probed. */
+ * iRAM top probed on hardware as 0x10000 (RAM verified up to 0xFE00). Throughput
+ * is per-byte bound (the dmabuf->txbuf copy + CRC run over iRAM), NOT round-trip
+ * bound -- bigger USB chunks did not help, so the chunk is kept small and equal
+ * to the eMMC staging size: one SDMA read then one copy per chunk, no extra iRAM
+ * for a large frame buffer. The freed iRAM holds the MMU page tables, and the
+ * D-cache (mmu_enable) is what actually lifts the per-byte path. The eMMC SDMA
+ * master reaches only the LOW window (0x1000..0x4FFF) and must not cross a 16 KiB
+ * SDMA boundary; an 8 KiB dmabuf (0x1000..0x3000) stays clear of both the
+ * boundary at 0x4000 and the page tables at 0x3000. */
 #ifndef DA_MAX_CHUNK
-#define DA_MAX_CHUNK        0x800u       /* 2 KiB = 4 eMMC blocks */
+#define DA_MAX_CHUNK        0x2000u      /* 8 KiB = 16 eMMC blocks (== staging) */
 #endif
 #ifndef DA_MAX_FRAME
-#define DA_MAX_FRAME        0x840u       /* header + da_io_t + chunk + CRC32 */
+#define DA_MAX_FRAME        0x2040u      /* header + da_io_t + chunk + CRC32 */
 #endif
+#ifndef DA_EMMC_STAGE
+#define DA_EMMC_STAGE       0x2000u      /* 8 KiB per eMMC SDMA read from the low
+                                          * dmabuf (0x1000..0x3000): stays well
+                                          * inside the 16 KiB boundary at 0x4000
+                                          * (the proven-safe transfer size) */
+#endif
+
+/* ---- MMU page tables (free low-iRAM window, inside the cacheable 2 MiB
+ * block 0, below the payload at 0x5000). L2 is 512*8 = 4 KiB at 0x3000..0x4000
+ * (right after the 8 KiB dmabuf); EXT_CSD scratch stays at 0x4000..0x4200; L1
+ * is 4*8 = 32 B at 0x4200. See mmu.c. */
+#define PGTABLE_L2_ADDR     0x3000u
+#define PGTABLE_L1_ADDR     0x4200u
+/* TCR_EL3: RES1(31,23) | T0SZ=32 | IRGN0=WB | ORGN0=WB | SH0=inner | TG0=4K |
+ * PS=32-bit. VA/PA = 4 GiB, initial lookup at level 1 (4 entries). */
+#define TCR_EL3_VALUE       0x80803520u
 
 /* ---- Controller bases (consumed by the shared drivers) ---------------- */
 #define USB_BASE_ADDR       0x20200000u  /* SPRD_USB_OTG_PHYS (Mentor MUSB) */
