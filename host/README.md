@@ -68,7 +68,8 @@ Root (or a udev rule for `1782:4d00`) is required for raw USB access.
 ## Notes
 
 - `--exec-lr` enables the BootROM saved-LR overwrite used on secure/CID-locked
-  SC9832E units (slot `0x4f18`, entry `addr+0x200`). Plain `load` suffices on an
+  SC9832E units (slot `0x4f18`, entry `addr` — this payload carries no 0x200
+  image header, unlike the stock signed FDL). Plain `load` suffices on an
   unlocked unit.
 - After `load`, stage-1 commands re-issue SET_CONFIGURATION (the agent arms its
   bulk endpoints in its SET_CONFIGURATION handler) and then `HELLO`.

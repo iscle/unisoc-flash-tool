@@ -170,11 +170,10 @@ static int emmc_cmd(uint32_t idx, uint32_t arg, uint32_t resp, uint32_t tm,
 		 * The high word is written last; it arms the engine. */
 		EMMC->SYS_ADDR_L = (uint32_t)(pa & 0xffffffffu);
 		EMMC->SYS_ADDR_H = (uint32_t)(pa >> 32);
-		/* Block size [11:0] plus a 16 KiB SDMA buffer boundary in [14:12]
-		 * (encoding 2). Every buffer sits in the low window 0x1000..0x5000
-		 * and no single chunk exceeds 12 KiB, so a transfer never crosses a
-		 * 16 KiB boundary -- no DMA-boundary interrupt servicing needed. */
-		EMMC->DMA_BLK_SIZE = (bsize & 0xFFFu) | (2u << 12);
+		/* Block size [11:0] plus a 16 KiB SDMA buffer boundary in [14:12].
+		 * The staging buffer never exceeds the boundary, so a transfer never
+		 * crosses it -- no DMA-boundary interrupt servicing needed. */
+		EMMC->DMA_BLK_SIZE = (bsize & 0xFFFu) | BLKSZ_SDMA_BOUND_16K;
 		EMMC->DMA_BLK_COUNT = bcnt;            /* V4 32-bit block count */
 	}
 
@@ -260,12 +259,17 @@ static int select_partition(uint32_t partition)
 
 int emmc_init(void)
 {
-	/* EXT_CSD is a 512-byte DMA read, so its buffer must sit in the
-	 * SDMA-reachable low iRAM window (see the dmabuf note in proto.c) -- a
-	 * stack buffer at 0x5000+ is not reachable by the eMMC DMA master and
-	 * would read back as stale zeros. 0x4000 is inside that window and clear
-	 * of the 8 KiB block dmabuf (0x1000..0x3000). */
-	uint8_t *const ext_csd = (uint8_t *)(uintptr_t)0x4000u;
+	/* EXT_CSD is a 512-byte DMA read, so its buffer must be reachable by the
+	 * eMMC SDMA master. On sc9832e that means the low iRAM window (see the
+	 * dmabuf note in proto.c): a .bss buffer at 0x5000+ would read back as
+	 * stale zeros. That SoC pins it via DA_EXTCSD_ADDR (soc.h), clear of the
+	 * block dmabuf; a SoC without that macro uses an aligned .bss buffer. */
+#ifdef DA_EXTCSD_ADDR
+	uint8_t *const ext_csd = (uint8_t *)(uintptr_t)DA_EXTCSD_ADDR;
+#else
+	static uint8_t ext_csd_buf[512] __attribute__((aligned(64)));
+	uint8_t *const ext_csd = ext_csd_buf;
+#endif
 
 	s_ready = false;
 	s_cur_part = 0xffffffffu;

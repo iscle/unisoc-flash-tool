@@ -5,13 +5,14 @@ SoCs. It runs from on-chip iRAM (no DRAM) and exposes direct raw eMMC
 read/write/erase, GPT partition access, a self-log (also mirrored to UART) and
 MMIO peek/poke over USB, for installing a user-built OS onto the device.
 
-Two targets are supported and share all of the code below — they differ only in
+Three targets are supported and share all of the code below — they differ only in
 `soc/<soc>/`:
 
 | `SOC=` | SoC | Codename | USB base | eMMC base | PMIC | eMMC gate | ADI |
 |--------|-----|----------|----------|-----------|------|-----------|-----|
 | `sc9832e` | SC9832E / SL8541E | sharkle | 0x20200000 | 0x20600000 | SC2721 | AP-AHB | normal |
 | `ums512`  | UMS512 (T610/T618) | sharkl5pro | 0x5FFF0000 | 0x71400000 | SC2730 | AP-APB | 15-bit |
+| `ums9230` | UMS9230 (T606/T612/T616) | qogirl6 | 0x64900000 | 0x201D0000 | SC2730 | AP-APB | 15-bit |
 
 ```
 payload/
@@ -30,7 +31,8 @@ payload/
 │   └── main.c           bring-up + dispatch loop
 └── soc/
     ├── sc9832e/{soc.h,plat.c,soc.mk}   sharkle registers + bring-up + iRAM map
-    └── ums512/{soc.h,plat.c,soc.mk}    sharkl5pro registers + bring-up + iRAM map
+    ├── ums512/{soc.h,plat.c,soc.mk}    sharkl5pro registers + bring-up + iRAM map
+    └── ums9230/{soc.h,plat.c,soc.mk}   qogirl6 registers + bring-up + iRAM map
 ```
 
 The shared wire-protocol + CRC headers live one level up in `../protocol`
@@ -40,10 +42,11 @@ the two ends can never drift.
 ## What it does (design highlights)
 
 - **No DRAM.** The payload never initialises or uses LPDDR. Everything lives in
-  the iRAM window; the tool is USB-bound (~40 MB/s, USB2-HS) and eMMC SDMA keeps
-  the pipe fed. Current footprint ≈ 49 KiB of the 52 KiB usable iRAM budget
-  (load `0x50003000`, ceiling `0x50010000`), identical on both SoCs; the
-  downloaded image is ≈ 13 KiB.
+  the iRAM window. The downloaded image is ≈ 16 KiB; with the shared 8 KiB frame
+  buffer, eMMC staging buffer, stack and MMU page tables it fits the iRAM budget
+  on every target (sc9832e loads at `0x5000`, ceiling `0x10000`; the sharkl5pro
+  family at `0x50003000`). On real SC9832E hardware, enabling the iRAM D-cache
+  lifts eMMC reads to ≈ 10 MB/s (now eMMC-bound) and writes to ≈ 4.6 MB/s.
 - **High-speed USB, forced.** `usb_init()` calls a per-SoC `usb_phy_init()` that
   drives the USB2 UTMI PHY into a high-speed-ready state (3.3 V supply and
   reference clocks on, isolation off, power switches on, VBUS-valid forced, the
@@ -90,13 +93,13 @@ Or in one shot: `../host/unisoc-dl --soc ums512 autoload build/ums512/da.bin -- 
 
 ## Protocol opcodes
 
-`HELLO READ WRITE ERASE DUMP_LOG PING RESYNC READ_REG WRITE_REG RESET`
+`HELLO READ WRITE ERASE DUMP_LOG PING RESYNC READ_REG WRITE_REG RESET INIT`
 (see `../protocol/da_proto.h`). READ/WRITE/ERASE operate on ≤ `DA_MAX_CHUNK`
 (8 KiB = 16 blocks) per frame; the host splits larger transfers.
 
 ## Status / what is verified here vs. on hardware
 
-Built clean (`-Wall -Wextra -Werror`) for AArch64 on **both** SoCs. The protocol
+Built clean (`-Wall -Wextra -Werror`) for AArch64 on **all three** SoCs. The protocol
 engine was verified by a **host-side loopback** of the real `common/proto.c`
 against mock USB/eMMC/log (HELLO/READ/WRITE byte-exact; NAK on bad
 CRC/opcode/oversize), and the host↔device wire format by shared-header
@@ -106,9 +109,10 @@ The register-level drivers (MUSB, SDHCI-v40/SDMA, ADI/PMIC/clock + USB-PHY
 bring-up) are transcribed from the vendor BSP's register layouts and
 **cannot be validated without the target hardware**. Points to confirm on a unit:
 
-- the iRAM ceiling (`DA_IRAM_END`) — both SoCs assume a 64 KiB iRAM at
-  `0x50000000`; the SC9832E value is the design's estimate and the UMS512 value
-  is carried over from it (T610/T618 iRAM is ≥ 64 KiB in practice);
+- the iRAM ceiling (`DA_IRAM_END`) — SC9832E is hardware-confirmed low-based
+  (`0x5000`..`0x10000`); the sharkl5pro-family targets assume a 64 KiB iRAM at
+  their base (`0x50000000` / `0x65000000`, the latter itself a placeholder — see
+  `soc/ums9230/soc.mk`) and must be confirmed per unit;
 - that the BootROM accepts an unsigned payload (else the host `--exec-lr` secure
   path is needed; the UMS512 exec-LR slot is unconfirmed);
 - the USB-PHY `usb_phy_init()` sequence — it is the vendor download agent's

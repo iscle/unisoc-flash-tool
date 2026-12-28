@@ -6,4 +6,4 @@
 #   unisoc-dl --soc ums9230 ...               (host profile must match)
 DA_LOAD_ADDRESS ?= 0x65000000
 DA_IRAM_END     ?= 0x65010000
-DA_STACK_SIZE   ?= 0x2000
+DA_STACK_SIZE   ?= 0x1000

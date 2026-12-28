@@ -8,19 +8,17 @@
  * those per-byte loops run from the L1 cache instead of ~10-cycle iRAM.
  *
  * Address map (identity, VA == PA, 4 KiB granule, T0SZ=32 => 4 GiB VA):
- *   level 1: 4 entries of 1 GiB.
- *     [0] 0x00000000..0x3FFFFFFF -> level-2 table (mixed iRAM/MMIO)
- *     [1] 0x40000000..0x7FFFFFFF -> Device   (AON_APB 0x402E_xxxx, analog 0x403E_xxxx)
- *     [2] 0x80000000..0xBFFFFFFF -> Device   (unused, harmless)
- *     [3] 0xC0000000..0xFFFFFFFF -> Device   (unused, harmless)
- *   level 2 (0..1 GiB in 2 MiB blocks):
- *     [0] 0x00000000..0x001FFFFF -> Normal WB cacheable  (iRAM: code/data/
- *                                   stack/dmabuf/page tables all live here)
- *     [1..511]                   -> Device  (eMMC 0x2060_xxxx, USB, SOF
- *                                   counter 0x2020_xxxx, clocks 0x20E0_xxxx, ...)
+ *   level 1: 4 entries of 1 GiB. The GiB that contains the iRAM points at a
+ *   level-2 table; the other three are flat Device blocks. All MMIO therefore
+ *   maps Device, so on-demand peripheral bring-up is unaffected.
+ *   level 2: 512 blocks of 2 MiB over the iRAM's GiB. The single block holding
+ *   the iRAM is Normal write-back cacheable (code/data/stack/dmabuf/page tables
+ *   all live there); every other block is Device.
  *
- * The tables sit in the free low-iRAM window below the payload (soc.h), inside
- * the cacheable block 0 -- the walker reads them cacheably (TCR IRGN/ORGN=WB).
+ * The iRAM block is located from DA_LOAD_ADDRESS, so the same code works for an
+ * iRAM at PA 0 (sc9832e) or at 0x5000_0000 / 0x6500_0000 (ums512 / ums9230).
+ * The page tables sit in cached iRAM -- the walker reads them cacheably
+ * (TCR IRGN/ORGN=WB).
  */
 #include "common.h"
 #include "config.h"
@@ -42,24 +40,52 @@
 #define L2_BLK        0x200000ull    /* 2 MiB */
 #define L1_BLK        0x40000000ull  /* 1 GiB */
 
+/* TCR_EL3: RES1(31,23) | T0SZ=32 | IRGN0=WB | ORGN0=WB | SH0=inner | TG0=4K |
+ * PS=32-bit. VA/PA = 4 GiB, initial lookup at level 1 (4 entries). SoC-neutral;
+ * a SoC may override it in soc.h if it ever needs a different geometry. */
+#ifndef TCR_EL3_VALUE
+#define TCR_EL3_VALUE 0x80803520u
+#endif
+
+/* Physical base of the 2 MiB iRAM block to cache: the load address floored to a
+ * 2 MiB boundary. sc9832e -> 0x0, ums512 -> 0x50000000, ums9230 -> 0x65000000. */
+#define IRAM_PA_BASE  ((uint64_t)DA_LOAD_ADDRESS & ~(L2_BLK - 1u))
+
+/* The page tables live in pinned low iRAM when the SoC provides fixed addresses
+ * (sc9832e), otherwise in ordinary .bss inside the cached iRAM block. */
+#if defined(PGTABLE_L1_ADDR) && defined(PGTABLE_L2_ADDR)
 static uint64_t *const l1 = (uint64_t *)(uintptr_t)PGTABLE_L1_ADDR;
 static uint64_t *const l2 = (uint64_t *)(uintptr_t)PGTABLE_L2_ADDR;
+#else
+static uint64_t l2_tbl[512] __attribute__((aligned(4096)));
+static uint64_t l1_tbl[4]   __attribute__((aligned(64)));
+static uint64_t *const l1 = l1_tbl;
+static uint64_t *const l2 = l2_tbl;
+#endif
 
 static void build_tables(void)
 {
+	const unsigned gib = (unsigned)(IRAM_PA_BASE >> 30) & 3u;
+	const unsigned blk = (unsigned)((IRAM_PA_BASE >> 21) & 0x1ffu);
+	const uint64_t gbase = (uint64_t)gib * L1_BLK;
 	unsigned i;
 
+	/* L2 covers the 1 GiB that holds the iRAM: the single 2 MiB block holding
+	 * the iRAM is Normal write-back cacheable, every other block is Device. */
 	for (i = 0; i < 512u; i++) {
-		uint64_t pa = (uint64_t)i * L2_BLK;
+		uint64_t pa = gbase + (uint64_t)i * L2_BLK;
 		l2[i] = pa | PTE_BLOCK | PTE_AF |
-			(i == 0u ? (PTE_SH_INNER | PTE_ATTR(ATTR_NORMAL))
-				 : PTE_ATTR(ATTR_DEVICE));
+			(i == blk ? (PTE_SH_INNER | PTE_ATTR(ATTR_NORMAL))
+				  : PTE_ATTR(ATTR_DEVICE));
 	}
 
-	l1[0] = (uint64_t)(uintptr_t)l2 | PTE_TABLE;
-	for (i = 1; i < 4u; i++)
-		l1[i] = ((uint64_t)i * L1_BLK) | PTE_BLOCK | PTE_AF |
-			PTE_ATTR(ATTR_DEVICE);
+	/* L1: the GiB holding the iRAM points at the L2 table; the other three are
+	 * flat Device blocks (all MMIO windows are Device this way). */
+	for (i = 0; i < 4u; i++)
+		l1[i] = (i == gib)
+			? ((uint64_t)(uintptr_t)l2 | PTE_TABLE)
+			: ((uint64_t)i * L1_BLK | PTE_BLOCK | PTE_AF |
+			   PTE_ATTR(ATTR_DEVICE));
 }
 
 /* Invalidate the whole data cache by set/way. The D-cache was off since reset,

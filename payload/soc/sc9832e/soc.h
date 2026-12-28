@@ -55,15 +55,22 @@
                                           * (the proven-safe transfer size) */
 #endif
 
-/* ---- MMU page tables (free low-iRAM window, inside the cacheable 2 MiB
- * block 0, below the payload at 0x5000). L2 is 512*8 = 4 KiB at 0x3000..0x4000
- * (right after the 8 KiB dmabuf); EXT_CSD scratch stays at 0x4000..0x4200; L1
- * is 4*8 = 32 B at 0x4200. See mmu.c. */
+/* ---- iRAM scratch layout (free low window, below the payload at 0x5000) ---- *
+ * HARDWARE-VERIFIED quirk: the eMMC SDMA master only reaches iRAM below 0x5000,
+ * so the block staging buffer (dmabuf) and the EXT_CSD scratch MUST be pinned
+ * in this window; a buffer at 0x5000+ completes with Transfer Complete but
+ * moves no data. The MMU page tables are read by the CPU table walker (not
+ * DMA), but also live here because the window is otherwise free. Layout:
+ *   0x1000..0x3000  dmabuf      (8 KiB, DA_EMMC_STAGE)
+ *   0x3000..0x4000  L2 table    (512 * 8 = 4 KiB)
+ *   0x4000..0x4200  EXT_CSD     (512 B)
+ *   0x4200..0x4220  L1 table    (4 * 8 = 32 B)
+ * Defining DA_DMABUF_ADDR / DA_EXTCSD_ADDR / PGTABLE_*_ADDR pins each buffer;
+ * a SoC that leaves them undefined gets ordinary .bss buffers instead. */
+#define DA_DMABUF_ADDR      0x1000u
 #define PGTABLE_L2_ADDR     0x3000u
+#define DA_EXTCSD_ADDR      0x4000u
 #define PGTABLE_L1_ADDR     0x4200u
-/* TCR_EL3: RES1(31,23) | T0SZ=32 | IRGN0=WB | ORGN0=WB | SH0=inner | TG0=4K |
- * PS=32-bit. VA/PA = 4 GiB, initial lookup at level 1 (4 entries). */
-#define TCR_EL3_VALUE       0x80803520u
 
 /* ---- Controller bases (consumed by the shared drivers) ---------------- */
 #define USB_BASE_ADDR       0x20200000u  /* SPRD_USB_OTG_PHYS (Mentor MUSB) */

@@ -37,8 +37,15 @@
 #define DA_IRAM_END         0x65010000u
 #endif
 #ifndef DA_STACK_SIZE
-#define DA_STACK_SIZE       0x2000u      /* 8 KiB */
+#define DA_STACK_SIZE       0x1000u      /* 4 KiB (matches the hardware-proven sc9832e stack) */
 #endif
+
+/* ---- iRAM scratch / MMU ------------------------------------------------ *
+ * As on ums512, the sc9832e low-iRAM-SDMA quirk is UNVERIFIED here, so the
+ * eMMC staging buffer, EXT_CSD scratch and MMU page tables use ordinary
+ * aligned .bss (DA_DMABUF_ADDR / DA_EXTCSD_ADDR / PGTABLE_*_ADDR left
+ * undefined); mmu.c caches the 2 MiB iRAM block located from DA_LOAD_ADDRESS.
+ * Note DA_LOAD_ADDRESS itself is still a placeholder (see above). */
 
 /* ---- Controller bases (consumed by the shared drivers) ---------------- */
 #define USB_BASE_ADDR       0x64900000u  /* SPRD_USB_BASE (Mentor MUSB regs) */

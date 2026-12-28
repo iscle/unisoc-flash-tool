@@ -1,8 +1,11 @@
 /*
  * Spreadtrum eMMC controller: SDHCI "v40" register map (Host Version 4 mode).
- * Driven with PIO via the Buffer Data Port (the DMA master cannot reach iRAM).
- * Register facts from the BSP sdio_reg_r8p0.h; layout and command encoding
- * re-expressed here, no BSP code reused.
+ * Driven with SDMA (64-bit addressing): this controller is DMA-only, so every
+ * data command programs the SDMA system address and the CPU never touches the
+ * Buffer Data Port. On sc9832e the SDMA master only reaches low iRAM, so the
+ * driver's buffers are pinned there (see emmc.c / proto.c). Register facts from
+ * the BSP sdio_reg_r8p0.h; layout and command encoding re-expressed here, no
+ * BSP code reused.
  */
 #ifndef __EMMC_REGS_H__
 #define __EMMC_REGS_H__
@@ -69,10 +72,11 @@ typedef struct {
 /* HOST_CTL2 */
 #define HC2_ENABLE_64BIT   0x20000000u  /* 64-bit system addressing (bit 29) */
 
-/* DMA_BLK_SIZE: the SDMA engine pauses with INT_DMA at every multiple of
- * 4 KiB << bound; 7 = 512 KiB (BSP SDHCI_DEFAULT_BOUNDARY_ARG). */
-#define BLKSZ_SDMA_BOUND_512K (7u << 12)
-#define BLKSZ(n)           (BLKSZ_SDMA_BOUND_512K | ((n) & 0xFFFu))
+/* DMA_BLK_SIZE[14:12]: the SDMA engine pauses with INT_DMA at every multiple of
+ * (4 KiB << field). The driver keeps each transfer within one boundary (the
+ * staging buffer is small), so the 16 KiB setting (field 2) is used and no
+ * boundary servicing is ever needed. */
+#define BLKSZ_SDMA_BOUND_16K  (2u << 12)
 
 /* EMMC_CLK_CTRL */
 #define CLK_INT_EN         BIT(0)
@@ -158,7 +162,5 @@ typedef struct {
 #define PART_ACCESS_BOOT1          1
 #define PART_ACCESS_BOOT2          2
 #define PART_ACCESS_RPMB           3
-
-#define EMMC_BLOCK_SIZE            512
 
 #endif /* __EMMC_REGS_H__ */

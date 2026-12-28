@@ -34,8 +34,18 @@
 #define DA_IRAM_END         0x50010000u
 #endif
 #ifndef DA_STACK_SIZE
-#define DA_STACK_SIZE       0x2000u      /* 8 KiB */
+#define DA_STACK_SIZE       0x1000u      /* 4 KiB (matches the hardware-proven sc9832e stack) */
 #endif
+
+/* ---- iRAM scratch / MMU ------------------------------------------------ *
+ * Unlike sc9832e, this target does NOT pin the eMMC staging buffer, the
+ * EXT_CSD scratch or the MMU page tables at fixed low addresses: the sc9832e
+ * "SDMA reaches only low iRAM" quirk is a hardware finding for that chip and is
+ * UNVERIFIED here. The shared code therefore falls back to ordinary aligned
+ * .bss buffers (DA_DMABUF_ADDR / DA_EXTCSD_ADDR / PGTABLE_*_ADDR left
+ * undefined), and mmu.c caches the 2 MiB iRAM block located from
+ * DA_LOAD_ADDRESS. If a unit turns out to share the quirk, define those macros
+ * here with addresses inside the reachable window. */
 
 /* ---- Controller bases (consumed by the shared drivers) ---------------- */
 #define USB_BASE_ADDR       0x5FFF0000u  /* SPRD_USB_REG_PHYS (Mentor MUSB) */

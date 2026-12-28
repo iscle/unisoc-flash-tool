@@ -173,6 +173,7 @@ static int cmd_load(int argc, char **argv, unsigned wait_ms)
 	fseek(f, 0, SEEK_SET);
 	if (sz <= 0) { fprintf(stderr, "load: empty file\n"); fclose(f); return 1; }
 	uint8_t *blob = malloc(sz);
+	if (!blob) { fprintf(stderr, "load: out of memory\n"); fclose(f); return 1; }
 	if (fread(blob, 1, sz, f) != (size_t)sz) { fclose(f); free(blob); return 1; }
 	fclose(f);
 
@@ -212,6 +213,7 @@ static int cmd_stage(int argc, char **argv, unsigned wait_ms)
 	fseek(f, 0, SEEK_SET);
 	if (sz <= 0) { fprintf(stderr, "stage: empty file\n"); fclose(f); return 1; }
 	uint8_t *blob = malloc(sz);
+	if (!blob) { fprintf(stderr, "stage: out of memory\n"); fclose(f); return 1; }
 	if (fread(blob, 1, sz, f) != (size_t)sz) { fclose(f); free(blob); return 1; }
 	fclose(f);
 

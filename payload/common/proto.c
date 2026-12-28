@@ -30,23 +30,28 @@
 
 /* One shared frame buffer. The protocol is strict request/response, so a large
  * payload is only ever inbound (WRITE) or outbound (READ), never both at once:
- * sharing one buffer (instead of separate rxbuf+txbuf) frees ~half the high
- * iRAM, which is what lets the chunk grow to 18 KiB. Handlers that reuse the
- * buffer for their response first copy any request fields they still need. */
+ * sharing one buffer (instead of separate rxbuf+txbuf) halves the high-iRAM
+ * footprint. Handlers that reuse the buffer for their response first copy any
+ * request fields they still need. */
 static uint8_t iobuf[DA_MAX_FRAME]  __attribute__((aligned(64)));
 static uint8_t *const rxbuf = iobuf;
 static uint8_t *const txbuf = iobuf;
 
 /*
- * The eMMC SDMA master can only reach the LOW iRAM window (verified on
- * hardware: block-DMA writes below 0x5000 land, 0x5000+ never do). The DA image
- * itself loads at 0x5000, so its .bss -- and an ordinary dmabuf array -- sits
- * in the unreachable region and every read comes back as stale zeros. Pin the
- * block-transfer buffer at a fixed 4 KiB-aligned address inside the reachable
- * window instead. 0x1000..0x5000 is free once the BootROM has handed off.
+ * Block staging buffer for eMMC transfers (DA_EMMC_STAGE bytes).
+ *
+ * On sc9832e the eMMC SDMA master can only reach the LOW iRAM window (verified
+ * on hardware: block-DMA writes below 0x5000 land, 0x5000+ never do). The DA
+ * image loads at 0x5000, so an ordinary .bss array would sit in the unreachable
+ * region and every read would come back as stale zeros. That SoC therefore
+ * pins the buffer at a fixed address in the reachable window via DA_DMABUF_ADDR
+ * (soc.h). A SoC that does not define it gets an ordinary aligned .bss buffer.
  */
-#define DMABUF_ADDR   0x1000u
-static uint8_t *const dmabuf = (uint8_t *)(uintptr_t)DMABUF_ADDR;
+#ifdef DA_DMABUF_ADDR
+static uint8_t *const dmabuf = (uint8_t *)(uintptr_t)DA_DMABUF_ADDR;
+#else
+static uint8_t dmabuf[DA_EMMC_STAGE] __attribute__((aligned(64)));
+#endif
 
 void proto_init(void)
 {

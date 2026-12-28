@@ -3,4 +3,4 @@
 # DA_IRAM_END is the conservative 64 KiB ceiling to confirm on hardware.
 DA_LOAD_ADDRESS ?= 0x50003000
 DA_IRAM_END     ?= 0x50010000
-DA_STACK_SIZE   ?= 0x2000
+DA_STACK_SIZE   ?= 0x1000

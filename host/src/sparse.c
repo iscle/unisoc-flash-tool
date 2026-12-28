@@ -143,8 +143,17 @@ static int flash_sparse(da_ctx *c, FILE *f, uint8_t part, uint64_t base_lba,
 			return DA_ERR_IO;
 
 		uint64_t out_bytes = (uint64_t)ch.chunk_sz * h->blk_sz;
-		uint64_t data_bytes = ch.total_sz - h->chunk_hdr_sz;
+		uint64_t data_bytes;
 		int rc = DA_OK;
+
+		/* total_sz counts this chunk's header + its on-disk data; a value
+		 * below the header size is a malformed image (would underflow). */
+		if (ch.total_sz < h->chunk_hdr_sz) {
+			fprintf(stderr, "\nsparse: bad chunk %u total_sz %u < hdr %u\n",
+				ci, ch.total_sz, h->chunk_hdr_sz);
+			return DA_ERR_IO;
+		}
+		data_bytes = ch.total_sz - h->chunk_hdr_sz;
 
 		switch (ch.type) {
 		case CHUNK_TYPE_RAW:
