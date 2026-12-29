@@ -59,31 +59,35 @@
 #define NOP_RETRIES      8u         /* NOP OUT retries (small: keep the 4 KiB
 				     * log ring from evicting the link lines) */
 #define FDEVINIT_POLLS   2000u      /* fDeviceInit clear poll           */
+#define UA_RETRIES       5u         /* CHECK-CONDITION / UNIT-ATTENTION drains */
 
 /* Layout of one candidate arena inside the uncached DMA window. UTRD at the
  * base (1024-byte aligned since every candidate is page aligned), UCD at
- * +0x400 (128-byte aligned, 0x480 long so it ends well before +0x1000), the
- * SCSI data bounce at +0x1000. The UTMRD (task-management list, required by
- * the controller but otherwise unused) sits alone in the window's top page,
- * clear of every candidate. */
+ * +0x400 (128-byte aligned, 0x480 long so it ends at +0x880), an 18-byte
+ * REQUEST SENSE buffer at +0x900 (its own slot so a sense fetch during a retry
+ * never clobbers staged write data), and the SCSI data bounce at +0x1000. The
+ * UTMRD (task-management list, required by the controller but otherwise
+ * unused) sits alone in the window's top page, clear of every candidate. */
 #define UFS_UCD_OFF      0x400u
+#define UFS_SENSE_OFF    0x900u
 #define UFS_DATA_OFF     0x1000u
 #define UFS_DATA_BYTES   DA_MAX_CHUNK                       /* 8 KiB bounce */
 #define UFS_UTMRD_ADDR   (UFS_DMA_BASE + UFS_DMA_SIZE - 0x1000u)
 
-/* Reachability-sweep candidate descriptor bases. Test #1's cached descriptors
- * at 0x6500d000 never got a writeback; these probe several uncached SRAM
- * offsets -- the DA ceiling, the vendor SPL's 0x65011800 neighbourhood, and
- * progressively higher -- and the first the controller completes into wins.
- * Each needs a 0x3000 arena (descriptors + bounce) that stays below the UTMRD
- * page; 0x6501c000 + 0x3000 == UFS_UTMRD_ADDR, so the list is exhaustive for a
- * 64 KiB window. */
+/* Reachability-sweep candidate descriptor bases (absolute values depend on
+ * UFS_DMA_BASE = DA_IRAM_END = 0x65012000: 0x65012000, 0x65013000, 0x65016000,
+ * 0x6501a000, 0x6501e000). Test #1's cached descriptors never got a writeback;
+ * these probe several uncached SRAM offsets and the first the controller
+ * completes into wins (test #2: the lowest, 0x65012000, works -- it was cache,
+ * not reachability). Each needs a 0x3000 arena (descriptors + bounce) that
+ * stays below the UTMRD page; the top candidate + 0x3000 == UFS_UTMRD_ADDR, so
+ * the list is exhaustive for a 64 KiB window. */
 static const uint32_t s_cand[] = {
-	UFS_DMA_BASE + 0x0000u,   /* 0x65010000 -- at the DA ceiling         */
-	UFS_DMA_BASE + 0x1000u,   /* 0x65011000 -- by the SPL's 0x65011800   */
-	UFS_DMA_BASE + 0x4000u,   /* 0x65014000                              */
-	UFS_DMA_BASE + 0x8000u,   /* 0x65018000                              */
-	UFS_DMA_BASE + 0xc000u,   /* 0x6501c000                              */
+	UFS_DMA_BASE + 0x0000u,   /* at the DA ceiling (adopted on test #2) */
+	UFS_DMA_BASE + 0x1000u,   /* by the vendor SPL's 0x65011800 spot    */
+	UFS_DMA_BASE + 0x4000u,
+	UFS_DMA_BASE + 0x8000u,
+	UFS_DMA_BASE + 0xc000u,
 };
 
 static ufs_info_t s_info;
@@ -95,6 +99,7 @@ static bool       s_ready;
 static volatile ufs_utrd_t  *s_utrd;
 static volatile ufs_ucd_t   *s_ucd;
 static volatile uint8_t     *s_data;
+static volatile uint8_t     *s_sense;
 static volatile ufs_utmrd_t *s_utmrd;
 
 /* UTRLDBR read back immediately after the doorbell write -- the single most
@@ -139,9 +144,10 @@ static uint32_t hi32(const volatile void *p)
 /* Point the live descriptor pointers at a candidate arena base. */
 static void bind_base(uint32_t base)
 {
-	s_utrd = (volatile ufs_utrd_t *)(uintptr_t)base;
-	s_ucd  = (volatile ufs_ucd_t  *)(uintptr_t)(base + UFS_UCD_OFF);
-	s_data = (volatile uint8_t    *)(uintptr_t)(base + UFS_DATA_OFF);
+	s_utrd  = (volatile ufs_utrd_t *)(uintptr_t)base;
+	s_ucd   = (volatile ufs_ucd_t  *)(uintptr_t)(base + UFS_UCD_OFF);
+	s_sense = (volatile uint8_t    *)(uintptr_t)(base + UFS_SENSE_OFF);
+	s_data  = (volatile uint8_t    *)(uintptr_t)(base + UFS_DATA_OFF);
 }
 
 /* ------------------------------------------------------------- UIC / DME */
@@ -383,26 +389,86 @@ static int ufs_read_unit_desc(uint8_t lun)
 
 /* ---------------------------------------------------------------- SCSI */
 
+/* REQUEST SENSE(6): read the pending sense data -- which also drains/clears a
+ * CHECK CONDITION such as the power-on UNIT ATTENTION -- into the dedicated
+ * sense slot, and log the sense key / ASC / ASCQ. Best-effort: a transport
+ * failure is logged but left for the caller's retry budget to handle. The
+ * sense slot is separate from the data bounce, so draining a UA mid-retry
+ * never disturbs a staged WRITE payload. */
+static void scsi_request_sense(uint8_t lun)
+{
+	volatile uint8_t *cdb;
+
+	upiu_begin(UPIU_COMMAND, lun);
+	s_ucd->req.flags = UPIU_FLAG_READ;
+	be32(&s_ucd->req.tsf[0], REQ_SENSE_LEN);   /* expected data-in length */
+	cdb = &s_ucd->req.tsf[4];
+	cdb[0] = SCSI_REQUEST_SENSE;
+	cdb[4] = REQ_SENSE_LEN;                    /* allocation length */
+	if (utp_exec(UTRD_DW0_READ, RSP_LEN_SCSI_DW, s_sense, REQ_SENSE_LEN)
+	    != SUCCESS) {
+		LOG("ufs: REQUEST SENSE transport failed\n");
+		return;
+	}
+	LOG("ufs: sense key=%02x asc=%02x ascq=%02x (status=%02x)\n",
+	    s_sense[SENSE_KEY_OFF] & 0x0fu, s_sense[SENSE_ASC_OFF],
+	    s_sense[SENSE_ASCQ_OFF], s_ucd->rsp.status);
+}
+
+/* Classify the Command-Response UPIU left in s_ucd->rsp after a SCSI command:
+ *   0  GOOD           (Target Success + SCSI status GOOD)
+ *   1  CHECK CONDITION (retryable after a REQUEST SENSE drains the sense)
+ *  -1  any other response (hard error). In a UFS Response UPIU the Response
+ *      byte is +6 and the SCSI Status byte is +7. */
+static int scsi_rsp_class(void)
+{
+	if (s_ucd->rsp.type != UPIU_RESPONSE)
+		return -1;
+	if (s_ucd->rsp.response == 0 && s_ucd->rsp.status == SCSI_STAT_GOOD)
+		return 0;
+	if (s_ucd->rsp.status == SCSI_STAT_CHECK_COND)
+		return 1;
+	return -1;
+}
+
 static int scsi_tur(uint8_t lun)
 {
-	upiu_begin(UPIU_COMMAND, lun);
-	s_ucd->req.tsf[4] = SCSI_TEST_UNIT_READY;  /* CDB[0]; rest zero */
-	if (utp_exec(UTRD_DW0_CMD, RSP_LEN_SCSI_DW, NULL, 0) != SUCCESS)
-		return ERROR;
-	if (s_ucd->rsp.type != UPIU_RESPONSE ||
-	    s_ucd->rsp.response != 0 || s_ucd->rsp.status != 0) {
-		LOG("ufs: TUR rsp type=%02x resp=%02x status=%02x\n",
-		    s_ucd->rsp.type, s_ucd->rsp.response, s_ucd->rsp.status);
-		return ERROR;
+	uint32_t i;
+
+	/* The first command after power-on/HCE-reset/link-startup draws a
+	 * UNIT ATTENTION (CHECK CONDITION); drain it with REQUEST SENSE and
+	 * retry until the LU reports GOOD. */
+	for (i = 0; i < UA_RETRIES; i++) {
+		int cls;
+
+		upiu_begin(UPIU_COMMAND, lun);
+		s_ucd->req.tsf[4] = SCSI_TEST_UNIT_READY;  /* CDB[0]; rest zero */
+		if (utp_exec(UTRD_DW0_CMD, RSP_LEN_SCSI_DW, NULL, 0) != SUCCESS)
+			return ERROR;
+
+		cls = scsi_rsp_class();
+		if (cls == 0)
+			return SUCCESS;
+		if (cls != 1) {
+			LOG("ufs: TUR rsp type=%02x resp=%02x status=%02x\n",
+			    s_ucd->rsp.type, s_ucd->rsp.response,
+			    s_ucd->rsp.status);
+			return ERROR;
+		}
+		LOG("ufs: TUR check-cond (resp=%02x) -> request sense\n",
+		    s_ucd->rsp.response);
+		scsi_request_sense(lun);                   /* drains the UA */
+		mdelay(10);
 	}
-	return SUCCESS;
+	LOG("ufs: TUR still check-cond after %u drains\n", UA_RETRIES);
+	return ERROR;
 }
 
 static int scsi_rw10(uint8_t lun, uint32_t lba, uint32_t count,
 		     uint8_t *buf, bool is_write)
 {
-	volatile uint8_t *cdb;
 	uint32_t bytes = count * s_info.block_size;
+	uint32_t i;
 
 	if (bytes > UFS_DATA_BYTES) {
 		LOG("ufs: rw bytes=%u exceeds bounce %u\n", bytes,
@@ -410,34 +476,51 @@ static int scsi_rw10(uint8_t lun, uint32_t lba, uint32_t count,
 		return ERROR;
 	}
 
-	/* Stage write data through the uncached bounce before the controller
-	 * reads it; read data is copied out of it afterwards. */
+	/* Stage write data through the uncached bounce once, before the first
+	 * attempt. REQUEST SENSE on a retry targets the separate sense slot, so
+	 * the staged WRITE payload in s_data survives across retries. */
 	if (is_write)
 		memcpy((void *)s_data, buf, bytes);
 
-	upiu_begin(UPIU_COMMAND, lun);
-	cdb = &s_ucd->req.tsf[4];
-	s_ucd->req.flags = is_write ? UPIU_FLAG_WRITE : UPIU_FLAG_READ;
-	be32(&s_ucd->req.tsf[0], bytes);           /* expected transfer length */
-	cdb[0] = is_write ? SCSI_WRITE10 : SCSI_READ10;
-	cdb[1] = 0;                                /* FDL2 clears FUA */
-	be32(&cdb[2], lba);
-	be16(&cdb[7], (uint16_t)count);
+	/* A UNIT ATTENTION can also surface on the first data access; drain and
+	 * retry the same way as TUR. */
+	for (i = 0; i < UA_RETRIES; i++) {
+		volatile uint8_t *cdb;
+		int cls;
 
-	if (utp_exec(is_write ? UTRD_DW0_WRITE : UTRD_DW0_READ,
-		     RSP_LEN_SCSI_DW, s_data, bytes) != SUCCESS)
-		return ERROR;
-	if (s_ucd->rsp.type != UPIU_RESPONSE ||
-	    s_ucd->rsp.response != 0 || s_ucd->rsp.status != 0) {
-		LOG("ufs: %s lba=%u rsp type=%02x resp=%02x status=%02x\n",
-		    is_write ? "WRITE" : "READ", lba, s_ucd->rsp.type,
-		    s_ucd->rsp.response, s_ucd->rsp.status);
-		return ERROR;
+		upiu_begin(UPIU_COMMAND, lun);
+		cdb = &s_ucd->req.tsf[4];
+		s_ucd->req.flags = is_write ? UPIU_FLAG_WRITE : UPIU_FLAG_READ;
+		be32(&s_ucd->req.tsf[0], bytes);       /* expected transfer length */
+		cdb[0] = is_write ? SCSI_WRITE10 : SCSI_READ10;
+		cdb[1] = 0;                            /* FDL2 clears FUA */
+		be32(&cdb[2], lba);
+		be16(&cdb[7], (uint16_t)count);
+
+		if (utp_exec(is_write ? UTRD_DW0_WRITE : UTRD_DW0_READ,
+			     RSP_LEN_SCSI_DW, s_data, bytes) != SUCCESS)
+			return ERROR;
+
+		cls = scsi_rsp_class();
+		if (cls == 0) {
+			if (!is_write)
+				memcpy(buf, (void *)s_data, bytes);
+			return SUCCESS;
+		}
+		if (cls != 1) {
+			LOG("ufs: %s lba=%u rsp type=%02x resp=%02x status=%02x\n",
+			    is_write ? "WRITE" : "READ", lba, s_ucd->rsp.type,
+			    s_ucd->rsp.response, s_ucd->rsp.status);
+			return ERROR;
+		}
+		LOG("ufs: %s lba=%u check-cond -> request sense\n",
+		    is_write ? "WRITE" : "READ", lba);
+		scsi_request_sense(lun);
+		mdelay(10);
 	}
-
-	if (!is_write)
-		memcpy(buf, (void *)s_data, bytes);
-	return SUCCESS;
+	LOG("ufs: %s lba=%u still check-cond after %u drains\n",
+	    is_write ? "WRITE" : "READ", lba, UA_RETRIES);
+	return ERROR;
 }
 
 /* ---------------------------------------------------------- base sweep */

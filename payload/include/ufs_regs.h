@@ -104,9 +104,20 @@
 
 /* ---- SCSI (carried in the COMMAND UPIU CDB) --------------------------- */
 #define SCSI_TEST_UNIT_READY 0x00u
+#define SCSI_REQUEST_SENSE   0x03u   /* drains a pending CHECK CONDITION     */
 #define SCSI_READ10          0x28u
 #define SCSI_WRITE10         0x2au
 #define SCSI_FLAG_FUA        0x08u   /* CDB byte 1: force unit access       */
+
+/* SCSI status byte (UFS Response UPIU byte 7) */
+#define SCSI_STAT_GOOD       0x00u
+#define SCSI_STAT_CHECK_COND 0x02u   /* sense data pending (e.g. UNIT ATTN)  */
+/* REQUEST SENSE(6) fixed-format reply: 18 bytes, sense key = byte2 & 0x0f,
+ * ASC = byte12, ASCQ = byte13. */
+#define REQ_SENSE_LEN        18u
+#define SENSE_KEY_OFF        2u
+#define SENSE_ASC_OFF        12u
+#define SENSE_ASCQ_OFF       13u
 
 /* ---- UTP transfer request descriptor (UTRD) --------------------------- */
 #define UTRD_CT_UFS      BIT(28)  /* command type 1 (UFS)                   */
