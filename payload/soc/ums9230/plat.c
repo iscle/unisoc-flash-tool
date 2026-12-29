@@ -132,3 +132,97 @@ void usb_phy_init(void)
 
 	LOG("plat: usb phy HS-ready (qogirl6)\n");
 }
+
+/* -------------------------------------------------------------- UFS M-PHY */
+
+/* Read-modify-write a 32-bit MMIO register: clear `mask`, set `val`. The M-PHY
+ * config writes below must preserve the unrelated bits of each register. */
+static void updbits32(uintptr_t a, uint32_t mask, uint32_t val)
+{
+	writel((readl(a) & ~mask) | val, a);
+}
+
+void ufs_phy_init(void)
+{
+	/*
+	 * Bring up the UFS M-PHY + controller exactly as the stock qogirl6 UFS
+	 * SPL does (file offset ~0x0BAC), replayed verbatim. There is no BSP code
+	 * reuse; the register facts are in soc.h. This runs before ufs_init()
+	 * touches the UFSHCI block, so HCE sees a powered, de-isolated PHY.
+	 *
+	 * Order matters for a PHY sequence, so the per-lane writes are issued in
+	 * the SPL's exact order (register-major, lane0 then lane1) rather than
+	 * folded into a loop that would reorder them.
+	 */
+	LOG("plat: ufs phy init begin\n");
+
+	/* 1) M-PHY + VCC supply rails (SC2730, clear-to-enable). vddemmccore
+	 *    doubles as the UFS device VCC; enable it here too so `init ufs`
+	 *    works even without a preceding `init plat`. */
+	pmic_open();
+	adi_setclr(ANA_LDO_EMMCCORE_PD_REG, 0, BIT_LDO_EMMCCORE_PD);
+	adi_setclr(ANA_LDO_VDDGEN0_PD_REG, 0,
+		   BIT_LDO_VDDGEN0_PD | BIT_LDO_AVDD18_PD);
+	adi_setclr(ANA_LDO_AVDD12_PD_REG, 0, BIT_LDO_AVDD12_PD);
+	mdelay(1);
+
+	/* 2) AP-APB UFS enable + PHY reset pulse. */
+	clrbits32(REG_AP_APB_UFS_EN, BIT_AP_APB_UFS_EN);
+	setbits32(REG_AP_APB_UFS_PHY, BIT_UFS_PHY_RESET);
+	udelay(10);
+	clrbits32(REG_AP_APB_UFS_PHY, BIT_UFS_PHY_RESET);
+	setbits32(REG_AP_APB_UFS_EN, BIT_AP_APB_UFS_EN);
+
+	/* 3) Clocks: AP-AHB UFS clock, AON UFS enable, config-bus clock. */
+	setbits32(REG_AP_AHB_UFS_CLK, BIT_AP_AHB_UFS_CLK);
+	setbits32(REG_AON_APB_UFS_EN, BIT_AON_APB_UFS_EN);
+	setbits32(REG_AP_AHB_UFS_CB, BIT_UFS_CB);
+	udelay(100);
+
+	/* 4) Analog block enable pulse. */
+	clrbits32(REG_UFS_ANA_EN, BIT_UFS_ANA_EN);
+	mdelay(1);
+	setbits32(REG_UFS_ANA_EN, BIT_UFS_ANA_EN);
+
+	/* 5) Per-lane M-PHY configuration (lane1 = lane0 + 0x800). */
+	setbits32(UFS_MPHY_L0 + UFS_MPHY_O_01C, 0x01000000u);
+	setbits32(UFS_MPHY_L1 + UFS_MPHY_O_01C, 0x01000000u);
+	setbits32(UFS_MPHY_L0 + UFS_MPHY_O_050, 0x30u);   /* lane0 only */
+	setbits32(UFS_MPHY_L0 + UFS_MPHY_O_050, 0xC00u);
+	updbits32(UFS_MPHY_L0 + UFS_MPHY_O_0C4, 0xFFFFFFu, 0x0C0C0Cu);
+	updbits32(UFS_MPHY_L1 + UFS_MPHY_O_0C4, 0xFFFFFFu, 0x0C0C0Cu);
+	updbits32(UFS_MPHY_L0 + UFS_MPHY_O_0CC, 0xFFFFFFu, 0x0D0D0Du);
+	updbits32(UFS_MPHY_L1 + UFS_MPHY_O_0CC, 0xFFFFFFu, 0x0D0D0Du);
+	setbits32(UFS_MPHY_L0 + UFS_MPHY_O_08C, 0x8000u);
+	setbits32(UFS_MPHY_L1 + UFS_MPHY_O_08C, 0x8000u);
+	setbits32(UFS_MPHY_L0 + UFS_MPHY_O_088, 0x20000u);
+	setbits32(UFS_MPHY_L1 + UFS_MPHY_O_088, 0x20000u);
+	updbits32(UFS_MPHY_L0 + UFS_MPHY_O_120, 0xFF00u, 0x4B00u);
+	updbits32(UFS_MPHY_L1 + UFS_MPHY_O_120, 0xFF00u, 0x4B00u);
+	updbits32(UFS_MPHY_L0 + UFS_MPHY_O_0F0, 0xFFFF0000u, 0x800000u);
+	updbits32(UFS_MPHY_L1 + UFS_MPHY_O_0F0, 0xFFFF0000u, 0x800000u);
+
+	/* 6) Switch from config-bus to reference clock, controller low-power
+	 *    config, drop PHY isolation. */
+	clrbits32(REG_AP_AHB_UFS_CB, BIT_UFS_CB);
+	setbits32(REG_AP_AHB_UFS_CB, BIT_UFS_REFCLK_ON);
+	setbits32(REG_AP_AHB_UFS_LP, BIT_UFS_LP);
+	clrbits32(REG_AP_AHB_UFS_LP, BIT_UFS_FORCE_ISOL);
+
+	/* 7) UFS controller reset pulse. */
+	setbits32(REG_AP_APB_UFS_RST, BIT_UFS_CTRL_RESET);
+	udelay(100);
+	clrbits32(REG_AP_APB_UFS_RST, BIT_UFS_CTRL_RESET);
+	udelay(10);
+
+	/* 8) Chip-version-1 M-PHY trim (this unit reads chip version 1). The
+	 *    FDL2-only HS efuse trim is intentionally skipped: the link stays at
+	 *    the default low-speed gear for now. */
+	if (readl(REG_AON_CHIP_VER) == UFS_CHIP_VER_V1) {
+		updbits32(UFS_MPHY_L0 + UFS_MPHY_O_048, 0xFF0000u, 0xD80000u);
+		setbits32(UFS_MPHY_L0 + UFS_MPHY_O_04C, 0x2000u);
+		LOG("plat: ufs mphy chip-v1 trim applied\n");
+	}
+
+	LOG("plat: ufs phy init done\n");
+}

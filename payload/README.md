@@ -99,20 +99,62 @@ Or in one shot: `../host/unisoc-dl --soc ums512 autoload build/ums512/da.bin -- 
 
 ## Status / what is verified here vs. on hardware
 
-Built clean (`-Wall -Wextra -Werror`) for AArch64 on **all three** SoCs. The protocol
-engine was verified by a **host-side loopback** of the real `common/proto.c`
-against mock USB/eMMC/log (HELLO/READ/WRITE byte-exact; NAK on bad
-CRC/opcode/oversize), and the host↔device wire format by shared-header
-CRC/struct round-trips and a BSL framing round-trip.
+Verification is incremental and per-capability. This matrix reflects what has
+actually been exercised on real silicon so far; it is updated as each path is
+confirmed.
 
-The register-level drivers (MUSB, SDHCI-v40/SDMA, ADI/PMIC/clock + USB-PHY
-bring-up) are transcribed from the vendor BSP's register layouts and
-**cannot be validated without the target hardware**. Points to confirm on a unit:
+| `SOC=`    | Build | USB DA enumerate | eMMC R/W | UFS link-up | UFS R/W |
+|-----------|-------|------------------|----------|-------------|---------|
+| `sc9832e` | ✅    | ✅               | ✅       | n/a         | n/a     |
+| `ums512`  | 🔧    | ⚠️               | ⚠️       | n/a         | n/a     |
+| `ums9230` | ✅    | ✅               | ⚠️ ¹     | ✅          | ✅ ²    |
+
+Legend: ✅ verified on real hardware · 🔧 builds clean, not hardware-tested (or
+exercised but not yet working) · ⚠️ untested / unknown · n/a not present on this
+SoC (no UFS controller on sc9832e/ums512 — no `UFS_BASE_ADDR`).
+
+¹ The ums9230 reference unit (DOOGEE Note56X Pro) is a **UFS** device; its SDHCI
+  bus is empty, so the eMMC driver cannot be exercised there and is carried
+  UNVERIFIED-ON-HARDWARE.
+² UFS read/write is **hardware-verified** on the DOOGEE Note56X Pro. `init ufs`
+  brings up the link, drains the power-on UNIT ATTENTION via REQUEST SENSE, and
+  reports LU0 = 4096 B x 31,240,192 (~122 GiB). Reads match the stock backup
+  byte-for-byte (SHA-256 over the static `logo` and `reserve1` partitions, 16 MiB
+  total) and are deterministic; WRITE(10) was proven by flashing a modified block
+  to `reserve1`, reading the change back, then restoring the original byte-for-byte.
+  Descriptors live in an uncached (Normal Non-Cacheable) iRAM window. The HS-gear
+  switch (HS-G2+) is still deferred -- the link runs at the default low-speed gear.
+
+What is behind the ✅ cells:
+
+- **sc9832e** was brought up on a real SC9832E end to end: the agent enumerates
+  over USB and the eMMC read/write path works (the "SDMA reaches only low iRAM"
+  quirk is an empirical hardware finding, and enabling the iRAM D-cache lifts
+  reads to ≈ 10 MB/s / writes ≈ 4.6 MB/s).
+- **ums9230** USB bring-up is hardware-verified on the DOOGEE Note56X Pro: the
+  agent loads at `0x65000800` via the host `--exec-lr` secure path, re-enumerates,
+  and the framed protocol works bidirectionally. UFS **link-up** is likewise
+  hardware-verified (the M-PHY replay + `DME_LINKSTARTUP` reach `HCS=0x0000000f`
+  — device present, both lists ready, UIC ready), and the full UFS read/write
+  path above the link is hardware-verified (see note ²).
+- **ums512** is build-clean only — nothing has been exercised on a T610/T618 yet;
+  its iRAM ceiling and exec-LR slot (see `soc/ums512/soc.h`) are both unconfirmed.
+
+Independently of hardware, the protocol engine was verified by a **host-side
+loopback** of the real `common/proto.c` against mock USB/eMMC/log (HELLO/READ/
+WRITE byte-exact; NAK on bad CRC/opcode/oversize), and the host↔device wire
+format by shared-header CRC/struct round-trips and a BSL framing round-trip.
+
+The register-level drivers behind the ⚠️/🔧 cells (MUSB, SDHCI-v40/SDMA,
+ADI/PMIC/clock, USB-PHY and UFS bring-up) are transcribed from the vendor BSP's
+register layouts and cross-checked against TF-A/U-Boot, but **cannot be declared
+validated without the target hardware**. Points still to confirm per unit:
 
 - the iRAM ceiling (`DA_IRAM_END`) — SC9832E is hardware-confirmed low-based
-  (`0x5000`..`0x10000`); the sharkl5pro-family targets assume a 64 KiB iRAM at
-  their base (`0x50000000` / `0x65000000`, the latter itself a placeholder — see
-  `soc/ums9230/soc.mk`) and must be confirmed per unit;
+  (`0x5000`..`0x10000`); ums9230's load address is confirmed from the stock PAC
+  and SRAM above `0x65010000` is demonstrably present (see `soc/ums9230/soc.mk`),
+  while the sharkl5pro (ums512) 64 KiB-at-`0x50000000` assumption is still
+  unconfirmed;
 - that the BootROM accepts an unsigned payload (else the host `--exec-lr` secure
   path is needed; the UMS512 exec-LR slot is unconfirmed);
 - the USB-PHY `usb_phy_init()` sequence — it is the vendor download agent's

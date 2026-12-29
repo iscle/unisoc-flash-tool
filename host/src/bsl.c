@@ -6,7 +6,57 @@
 
 #define HDLC_FLAG    0x7e
 #define HDLC_ESCAPE  0x7d
-#define BSL_TIMEOUT  3000   /* ms */
+#define BSL_TIMEOUT  3000   /* ms (default) */
+
+/* ---- transfer timeout (tunable for connect-retry polling) ---- */
+
+static unsigned g_timeout = BSL_TIMEOUT;
+
+void bsl_set_timeout(unsigned ms)
+{
+	g_timeout = ms ? ms : BSL_TIMEOUT;
+}
+
+/* ---- checksum selection ---- */
+
+static bsl_crc_mode_t g_crc_mode = BSL_CRC16;
+
+void bsl_set_crc(bsl_crc_mode_t mode)
+{
+	g_crc_mode = mode;
+}
+
+/* Spreadtrum 16-bit one's-complement frame checksum (dl_crc.c frm_chk).
+ * The stock FDL1 validates USB packets with THIS, not CRC-16. It sums the
+ * buffer as little-endian 16-bit words (device is ARM LE), folds the carries,
+ * and returns the one's complement. Appending the result little-endian makes
+ * the device's own frm_chk over header+content+checksum come out to 0. */
+static uint16_t frm_chk(const uint8_t *src, int len)
+{
+	uint32_t sum = 0;
+	while (len > 3) {
+		sum += (uint16_t)(src[0] | (src[1] << 8)); src += 2;
+		sum += (uint16_t)(src[0] | (src[1] << 8)); src += 2;
+		len -= 4;
+	}
+	switch (len & 0x03) {
+	case 2:
+		sum += (uint16_t)(src[0] | (src[1] << 8));
+		break;
+	case 3:
+		sum += (uint16_t)(src[0] | (src[1] << 8)); src += 2;
+		sum += src[0];
+		break;
+	case 1:
+		sum += src[0];
+		break;
+	default:
+		break;
+	}
+	sum = (sum >> 16) + (sum & 0xffff);
+	sum += (sum >> 16);
+	return (uint16_t)(~sum);
+}
 
 /* ---- framing ---- */
 
@@ -40,9 +90,17 @@ static int bsl_frame(uint8_t *out, int type, const uint8_t *data, int len)
 		memcpy(pkt + n, data, len);
 		n += len;
 	}
-	crc = da_crc16(pkt, n);
-	pkt[n++] = (crc >> 8) & 0xff;
-	pkt[n++] = crc & 0xff;
+	if (g_crc_mode == BSL_FRMCHK) {
+		/* FDL1 stage: 16-bit frame sum, appended little-endian. */
+		uint16_t s = frm_chk(pkt, n);
+		pkt[n++] = s & 0xff;
+		pkt[n++] = (s >> 8) & 0xff;
+	} else {
+		/* BootROM stage: CRC-16/XMODEM, appended big-endian. */
+		crc = da_crc16(pkt, n);
+		pkt[n++] = (crc >> 8) & 0xff;
+		pkt[n++] = crc & 0xff;
+	}
 
 	o = 0;
 	out[o++] = HDLC_FLAG;
@@ -55,7 +113,7 @@ static int bsl_send(usb_dev_t *d, int type, const uint8_t *data, int len)
 {
 	static uint8_t out[2 * (8 + 65536)];
 	int n = bsl_frame(out, type, data, len);
-	int rc = usb_bulk_out(d, out, n, BSL_TIMEOUT);
+	int rc = usb_bulk_out(d, out, n, g_timeout);
 	return (rc == n) ? 0 : -1;
 }
 
@@ -65,7 +123,7 @@ static int bsl_recv_type(usb_dev_t *d)
 	uint8_t raw[4096], pkt[4096];
 	int n, i, o = 0, in = 0;
 
-	n = usb_bulk_in(d, raw, sizeof(raw), BSL_TIMEOUT);
+	n = usb_bulk_in(d, raw, sizeof(raw), g_timeout);
 	if (n <= 0)
 		return -1;
 
@@ -119,7 +177,7 @@ static int bsl_recv(usb_dev_t *d, uint8_t *payload, int maxlen, int *outlen)
 	uint8_t raw[4096], pkt[4096];
 	int n, i, o = 0, in = 0, len;
 
-	n = usb_bulk_in(d, raw, sizeof(raw), BSL_TIMEOUT);
+	n = usb_bulk_in(d, raw, sizeof(raw), g_timeout);
 	if (n <= 0)
 		return -1;
 	for (i = 0; i < n; i++) {
@@ -156,11 +214,17 @@ static int bsl_hello_connect(usb_dev_t *d)
 	uint8_t hello = HDLC_FLAG;
 	int rep;
 
-	usb_bulk_out(d, &hello, 1, BSL_TIMEOUT);
+	usb_bulk_out(d, &hello, 1, g_timeout);
 	rep = bsl_recv_type(d);
 	if (rep != BSL_REP_VER)
 		fprintf(stderr, "bsl: hello reply 0x%02x (expected VER) - continuing\n", rep);
 	return bsl_cmd(d, BSL_CMD_CONNECT, NULL, 0);
+}
+
+int bsl_connect(usb_dev_t *d)
+{
+	bsl_set_crc(BSL_CRC16);
+	return bsl_hello_connect(d);
 }
 
 /* Upload a blob to iRAM but do NOT execute it (debug: stage only). */
@@ -234,8 +298,9 @@ int bsl_test_frame(uint8_t *out, int type, const uint8_t *data, int len)
 
 /* ---- public ---- */
 
-int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
-		      size_t size, unsigned chunk, uint32_t exec_lr_addr)
+int bsl_load_and_exec_entry(usb_dev_t *d, uint32_t addr, uint32_t entry,
+			    const uint8_t *blob, size_t size, unsigned chunk,
+			    uint32_t exec_lr_addr)
 {
 	uint8_t arg[8];
 	int rep;
@@ -247,7 +312,7 @@ int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
 	/* Hello: a single raw 0x7e, expect the version banner. */
 	{
 		uint8_t hello = HDLC_FLAG;
-		usb_bulk_out(d, &hello, 1, BSL_TIMEOUT);
+		usb_bulk_out(d, &hello, 1, g_timeout);
 		rep = bsl_recv_type(d);
 		if (rep != BSL_REP_VER)
 			fprintf(stderr,
@@ -286,12 +351,10 @@ int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
 		 * 8-byte MIDST): its `ret` then jumps straight into the payload we
 		 * just uploaded, bypassing the signature check.
 		 *
-		 * Entry = addr: the payload's _start is linked at DA_LOAD_ADDRESS,
-		 * which equals the load addr, and it has no 0x200 header. (The stock
-		 * Spreadtrum FDL does carry a 0x200 header, hence the +0x200 seen in
-		 * other loaders; this from-scratch payload does not.) */
+		 * `entry` is the jump target the caller chose: addr for our
+		 * header-less DA, or addr+0x200 for a stock signed FDL (0x200 DHTB
+		 * header). */
 		uint8_t lr[8];
-		uint32_t entry = addr;
 		be32(arg, exec_lr_addr);
 		be32(arg + 4, 8);
 		if (bsl_cmd(d, BSL_CMD_START_DATA, arg, 8) != 0)
@@ -311,4 +374,12 @@ int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
 		return -1;
 
 	return 0;
+}
+
+/* Convenience wrapper: entry == addr (header-less payload, e.g. our DA). */
+int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
+		      size_t size, unsigned chunk, uint32_t exec_lr_addr)
+{
+	return bsl_load_and_exec_entry(d, addr, addr, blob, size, chunk,
+				       exec_lr_addr);
 }

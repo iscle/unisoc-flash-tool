@@ -21,6 +21,7 @@
 #include "usb.h"
 #include "plat.h"
 #include "emmc.h"
+#include "ufs.h"
 #include "log.h"
 
 /* Idle receive slice: how long one usb_recv waits before we loop (and pet any
@@ -52,6 +53,40 @@ static uint8_t *const dmabuf = (uint8_t *)(uintptr_t)DA_DMABUF_ADDR;
 #else
 static uint8_t dmabuf[DA_EMMC_STAGE] __attribute__((aligned(64)));
 #endif
+
+/*
+ * Storage abstraction.
+ *
+ * A qogirl6 board is EITHER eMMC or UFS (the strap at BOOT_STORAGE_STRAP_REG
+ * selects which; the host reads it and issues the matching DA_INIT). Only one
+ * backend is ever active at a time; it is selected by whichever storage INIT
+ * last succeeded, and READ/WRITE/HELLO route to it through this layer. The key
+ * difference the layer hides is the logical block size: 512 for eMMC, but 4096
+ * for the UFS user LU -- so everything downstream works in s_block_size units,
+ * never a hard-coded 512. `unit` is the eMMC partition or the UFS LUN.
+ */
+enum { STOR_NONE = 0, STOR_EMMC, STOR_UFS };
+static int      s_storage = STOR_NONE;
+static uint32_t s_block_size;        /* bytes per block of the active backend */
+
+static int stor_read(uint32_t unit, uint32_t lba, uint32_t count, uint8_t *buf)
+{
+	switch (s_storage) {
+	case STOR_EMMC: return emmc_read(unit, lba, count, buf);
+	case STOR_UFS:  return ufs_read(unit, lba, count, buf);
+	default:        return ERROR;
+	}
+}
+
+static int stor_write(uint32_t unit, uint32_t lba, uint32_t count,
+		      const uint8_t *buf)
+{
+	switch (s_storage) {
+	case STOR_EMMC: return emmc_write(unit, lba, count, buf);
+	case STOR_UFS:  return ufs_write(unit, lba, count, buf);
+	default:        return ERROR;
+	}
+}
 
 void proto_init(void)
 {
@@ -119,19 +154,33 @@ static int find_magic(const uint8_t *buf, int n)
 
 static void do_hello(uint16_t seq)
 {
-	const emmc_info_t *mi = emmc_get_info();
 	da_hello_t *hi = (da_hello_t *)(txbuf + DA_HDR_SIZE);
 
 	hi->proto_version = DA_PROTO_VERSION;
 	hi->fw_version    = 0x00010000u;    /* 1.0.0 */
 	hi->max_chunk     = DA_MAX_CHUNK;
-	hi->block_size    = mi->block_size;
-	hi->sec_count     = mi->sec_count;
-	hi->cid[0] = mi->cid[0]; hi->cid[1] = mi->cid[1];
-	hi->cid[2] = mi->cid[2]; hi->cid[3] = mi->cid[3];
-	hi->bus_width = mi->bus_width;
-	hi->hs = mi->hs;
+	hi->cid[0] = hi->cid[1] = hi->cid[2] = hi->cid[3] = 0;
+	hi->bus_width = 0;
+	hi->hs = 0;
 	hi->rsvd = 0;
+
+	/* Report the active backend's geometry. Before any storage INIT both are
+	 * 0; the host re-reads HELLO after INIT to pick up the real block size. */
+	if (s_storage == STOR_UFS) {
+		const ufs_info_t *ui = ufs_get_info();
+
+		hi->block_size = ui ? ui->block_size : 0;
+		hi->sec_count  = ui ? ui->block_count : 0;
+	} else {
+		const emmc_info_t *mi = emmc_get_info();
+
+		hi->block_size = mi->block_size;
+		hi->sec_count  = mi->sec_count;
+		hi->cid[0] = mi->cid[0]; hi->cid[1] = mi->cid[1];
+		hi->cid[2] = mi->cid[2]; hi->cid[3] = mi->cid[3];
+		hi->bus_width = mi->bus_width;
+		hi->hs = mi->hs;
+	}
 
 	send_resp(seq, DA_OP_HELLO, DA_FLAG_RESP | DA_FLAG_LAST, NULL,
 		  sizeof(*hi));
@@ -159,6 +208,17 @@ static void do_init(uint16_t seq, const uint8_t *payload, uint32_t plen)
 		rc = emmc_init();
 		LOG("proto: INIT emmc rc=%d\n", rc);
 		if (rc != SUCCESS) { send_nak(seq, DA_OP_INIT, DA_NAK_EMMC_ERR); return; }
+		s_storage = STOR_EMMC;
+		s_block_size = emmc_get_info()->block_size;
+		send_ack(seq, DA_OP_INIT);
+		break;
+	case DA_INIT_UFS:
+		LOG("proto: INIT ufs begin\n");
+		rc = ufs_init();
+		LOG("proto: INIT ufs rc=%d\n", rc);
+		if (rc != SUCCESS) { send_nak(seq, DA_OP_INIT, DA_NAK_EMMC_ERR); return; }
+		s_storage = STOR_UFS;
+		s_block_size = ufs_get_info()->block_size;
 		send_ack(seq, DA_OP_INIT);
 		break;
 	default:
@@ -167,36 +227,46 @@ static void do_init(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	}
 }
 
-/* Largest eMMC block count per SDMA transfer through the low dmabuf. */
-#define STAGE_BLOCKS  (DA_EMMC_STAGE / EMMC_BLOCK_SIZE)
+/* Blocks per staging transfer through dmabuf, for the active block size.
+ * dmabuf is DA_EMMC_STAGE bytes and a transfer is bounded to DA_MAX_CHUNK, so
+ * one pass covers a full chunk for both 512-byte (16 blocks) and 4096-byte
+ * (2 blocks) backends. */
+static uint32_t stage_blocks(void)
+{
+	return s_block_size ? (DA_EMMC_STAGE / s_block_size) : 0;
+}
 
 static void do_read(uint16_t seq, const uint8_t *payload, uint32_t plen)
 {
 	da_io_t io;                 /* copied out: the response reuses this buffer */
-	uint32_t bytes, done;
+	uint32_t bytes, done, stage;
 	uint8_t *dst;
 
 	if (plen < sizeof(da_io_t)) { send_nak(seq, DA_OP_READ, DA_NAK_BAD_LENGTH); return; }
+	if (s_storage == STOR_NONE) { send_nak(seq, DA_OP_READ, DA_NAK_NOT_READY); return; }
 	io = *(const da_io_t *)payload;
-	if (io.count == 0 || io.count * EMMC_BLOCK_SIZE > DA_MAX_CHUNK) {
+	stage = stage_blocks();
+	if (io.count == 0 || stage == 0 ||
+	    io.count * s_block_size > DA_MAX_CHUNK) {
 		send_nak(seq, DA_OP_READ, DA_NAK_BAD_ARG); return;
 	}
-	bytes = io.count * EMMC_BLOCK_SIZE;
+	bytes = io.count * s_block_size;
 	dst = txbuf + DA_HDR_SIZE;
 
-	/* Fill the USB payload with staging-size eMMC reads: the SDMA master only
-	 * reaches dmabuf in the low window, so each transfer is capped to
-	 * STAGE_BLOCKS and copied up into the outbound buffer (cached now). */
+	/* Fill the USB payload with staging-size reads out of dmabuf, each copied
+	 * up into the outbound buffer. (On SoCs where the block-DMA master only
+	 * reaches dmabuf's low window this staging is required; elsewhere it is a
+	 * harmless single pass.) */
 	for (done = 0; done < io.count; ) {
 		uint32_t n = io.count - done;
 
-		if (n > STAGE_BLOCKS)
-			n = STAGE_BLOCKS;
-		if (emmc_read(io.partition, io.lba + done, n, dmabuf) != SUCCESS) {
+		if (n > stage)
+			n = stage;
+		if (stor_read(io.partition, io.lba + done, n, dmabuf) != SUCCESS) {
 			send_nak(seq, DA_OP_READ, DA_NAK_EMMC_ERR); return;
 		}
-		memcpy(dst + (size_t)done * EMMC_BLOCK_SIZE, dmabuf,
-		       (size_t)n * EMMC_BLOCK_SIZE);
+		memcpy(dst + (size_t)done * s_block_size, dmabuf,
+		       (size_t)n * s_block_size);
 		done += n;
 	}
 	send_resp(seq, DA_OP_READ, DA_FLAG_RESP | DA_FLAG_LAST, NULL, bytes);
@@ -205,15 +275,18 @@ static void do_read(uint16_t seq, const uint8_t *payload, uint32_t plen)
 static void do_write(uint16_t seq, const uint8_t *payload, uint32_t plen)
 {
 	da_io_t io;
-	uint32_t bytes, done;
+	uint32_t bytes, done, stage;
 	const uint8_t *src;
 
 	if (plen < sizeof(da_io_t)) { send_nak(seq, DA_OP_WRITE, DA_NAK_BAD_LENGTH); return; }
+	if (s_storage == STOR_NONE) { send_nak(seq, DA_OP_WRITE, DA_NAK_NOT_READY); return; }
 	io = *(const da_io_t *)payload;
-	if (io.count == 0 || io.count * EMMC_BLOCK_SIZE > DA_MAX_CHUNK) {
+	stage = stage_blocks();
+	if (io.count == 0 || stage == 0 ||
+	    io.count * s_block_size > DA_MAX_CHUNK) {
 		send_nak(seq, DA_OP_WRITE, DA_NAK_BAD_ARG); return;
 	}
-	bytes = io.count * EMMC_BLOCK_SIZE;
+	bytes = io.count * s_block_size;
 	if (plen < sizeof(da_io_t) + bytes) {
 		send_nak(seq, DA_OP_WRITE, DA_NAK_TRUNCATED); return;
 	}
@@ -222,11 +295,11 @@ static void do_write(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	for (done = 0; done < io.count; ) {
 		uint32_t n = io.count - done;
 
-		if (n > STAGE_BLOCKS)
-			n = STAGE_BLOCKS;
-		memcpy(dmabuf, src + (size_t)done * EMMC_BLOCK_SIZE,
-		       (size_t)n * EMMC_BLOCK_SIZE);
-		if (emmc_write(io.partition, io.lba + done, n, dmabuf) != SUCCESS) {
+		if (n > stage)
+			n = stage;
+		memcpy(dmabuf, src + (size_t)done * s_block_size,
+		       (size_t)n * s_block_size);
+		if (stor_write(io.partition, io.lba + done, n, dmabuf) != SUCCESS) {
 			send_nak(seq, DA_OP_WRITE, DA_NAK_EMMC_ERR); return;
 		}
 		done += n;
@@ -240,6 +313,9 @@ static void do_erase(uint16_t seq, const uint8_t *payload, uint32_t plen)
 
 	if (plen < sizeof(da_io_t)) { send_nak(seq, DA_OP_ERASE, DA_NAK_BAD_LENGTH); return; }
 	if (io->count == 0) { send_nak(seq, DA_OP_ERASE, DA_NAK_BAD_ARG); return; }
+
+	/* Erase is eMMC-only; UFS UNMAP is not implemented. */
+	if (s_storage != STOR_EMMC) { send_nak(seq, DA_OP_ERASE, DA_NAK_NOT_READY); return; }
 
 	if (emmc_erase(io->partition, io->lba, io->count) != SUCCESS) {
 		send_nak(seq, DA_OP_ERASE, DA_NAK_EMMC_ERR); return;
@@ -261,6 +337,32 @@ static void do_read_reg(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	if (plen < sizeof(*r)) { send_nak(seq, DA_OP_READ_REG, DA_NAK_BAD_LENGTH); return; }
 	resp.value = readl_safe(r->addr);
 	send_resp(seq, DA_OP_READ_REG, DA_FLAG_RESP | DA_FLAG_LAST, &resp, sizeof(resp));
+}
+
+/* Bulk memory/ROM read. Reads len (<= DA_MAX_CHUNK) bytes from an absolute
+ * address straight into the outbound frame, using fault-tolerant 32-bit reads
+ * (readl_safe) so it is safe over ROM, registers and unmapped holes alike --
+ * the natural way to dump the BootROM (0x20300000) or any MMIO window. */
+static void do_read_mem(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	da_rmem_t rm;
+	uint32_t i, len;
+	uint8_t *dst = txbuf + DA_HDR_SIZE;
+
+	if (plen < sizeof(rm)) { send_nak(seq, DA_OP_READ_MEM, DA_NAK_BAD_LENGTH); return; }
+	rm = *(const da_rmem_t *)payload;
+	len = rm.len;
+	if (len == 0 || len > DA_MAX_CHUNK) { send_nak(seq, DA_OP_READ_MEM, DA_NAK_BAD_ARG); return; }
+
+	for (i = 0; i + 4 <= len; i += 4) {
+		uint32_t w = readl_safe(rm.addr + i);
+		memcpy(dst + i, &w, 4);     /* LE target: byte order preserved */
+	}
+	if (i < len) {                      /* unaligned tail (<4 bytes) */
+		uint32_t w = readl_safe(rm.addr + i);
+		memcpy(dst + i, &w, len - i);
+	}
+	send_resp(seq, DA_OP_READ_MEM, DA_FLAG_RESP | DA_FLAG_LAST, NULL, len);
 }
 
 static void do_write_reg(uint16_t seq, const uint8_t *payload, uint32_t plen)
@@ -356,6 +458,7 @@ static void handle_frame(int n)
 	case DA_OP_PING:      send_ack(seq, DA_OP_PING); break;
 	case DA_OP_RESYNC:    usb_rx_reset(); send_ack(seq, DA_OP_RESYNC); break;
 	case DA_OP_READ_REG:  do_read_reg(seq, payload, length); break;
+	case DA_OP_READ_MEM:  do_read_mem(seq, payload, length); break;
 	case DA_OP_WRITE_REG: do_write_reg(seq, payload, length); break;
 	case DA_OP_RESET:     do_reset(seq, payload, length); break;
 	case DA_OP_INIT:      do_init(seq, payload, length); break;

@@ -244,6 +244,37 @@ int da_read_reg(da_ctx *c, uint32_t addr, uint32_t *val)
 	return rc;
 }
 
+int da_read_mem(da_ctx *c, uint32_t addr, uint32_t len, uint8_t *buf)
+{
+	uint32_t cb = c->max_chunk ? c->max_chunk : 0x2000;
+	uint32_t done = 0;
+
+	cb &= ~3u;                      /* keep each chunk word-aligned */
+	if (cb == 0)
+		cb = 4;
+
+	while (done < len) {
+		uint32_t n = len - done;
+		uint32_t rlen = 0;
+		uint8_t nak = 0;
+		da_rmem_t rm;
+		int rc;
+
+		if (n > cb)
+			n = cb;
+		rm.addr = addr + done;
+		rm.len  = n;
+		rc = da_transact(c, DA_OP_READ_MEM, &rm, sizeof(rm),
+				 buf + done, n, &rlen, &nak);
+		if (rc != DA_OK)
+			return rc;
+		if (rlen != n)
+			return DA_ERR_PROTO;
+		done += n;
+	}
+	return DA_OK;
+}
+
 int da_write_reg(da_ctx *c, uint32_t addr, uint32_t val)
 {
 	da_wreg_t w = { addr, val };

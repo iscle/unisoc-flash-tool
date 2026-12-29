@@ -59,6 +59,7 @@ enum {
 	DA_OP_WRITE_REG = 0x09,  /* 32-bit MMIO poke (debug)        */
 	DA_OP_RESET     = 0x0A,  /* reboot to a selectable mode     */
 	DA_OP_INIT      = 0x0B,  /* initialize one peripheral (req: da_init_t) */
+	DA_OP_READ_MEM  = 0x0C,  /* bulk memory/ROM read (req: da_rmem_t)      */
 };
 
 /* DA_OP_INIT request: which peripheral to bring up. Peripherals are brought up
@@ -68,6 +69,7 @@ typedef struct __attribute__((packed)) { uint32_t which; } da_init_t;
 enum {
 	DA_INIT_PLAT = 0,  /* clocks, PMIC rails, eMMC controller gate */
 	DA_INIT_EMMC = 1,  /* eMMC card identify + mode select         */
+	DA_INIT_UFS  = 2,  /* UFS M-PHY/link/device-init + identify LU0 */
 };
 
 /* flags */
@@ -91,24 +93,31 @@ enum {
 	DA_NAK_TRUNCATED   = 10,
 };
 
-/* READ/WRITE/ERASE request header (WRITE is followed by count*block_size data) */
+/* READ/WRITE/ERASE request header (WRITE is followed by count*block_size data).
+ * `partition` selects an eMMC hardware partition; for UFS it is the logical
+ * unit number (0 = the user LU). `count` is in block_size units, where
+ * block_size is whatever the active backend reports in HELLO (512 for eMMC,
+ * 4096 for the UFS user LU) -- it is NOT fixed at 512. */
 typedef struct __attribute__((packed)) {
-	uint8_t  partition;   /* 0=USER 1=BOOT1 2=BOOT2 3=RPMB */
+	uint8_t  partition;   /* eMMC: 0=USER 1=BOOT1 2=BOOT2 3=RPMB; UFS: LUN */
 	uint8_t  rsvd[3];
 	uint32_t lba;         /* starting block */
-	uint32_t count;       /* number of 512-byte blocks */
+	uint32_t count;       /* number of blocks (block_size units) */
 } da_io_t;
 
-/* HELLO response payload */
+/* HELLO response payload. block_size/sec_count describe whichever storage
+ * backend is currently initialized (0 before any DA_OP_INIT); the host must
+ * re-read them after bringing storage up. cid/bus_width/hs are eMMC-only and
+ * read 0 for UFS. */
 typedef struct __attribute__((packed)) {
 	uint32_t proto_version;
 	uint32_t fw_version;
 	uint32_t max_chunk;    /* max data bytes per frame payload */
-	uint32_t block_size;   /* 512 */
-	uint32_t sec_count;    /* total 512-byte sectors (USER)   */
-	uint32_t cid[4];       /* raw CMD2 response words         */
-	uint8_t  bus_width;    /* 1 or 8 */
-	uint8_t  hs;           /* high-speed enabled */
+	uint32_t block_size;   /* bytes per block: 512 eMMC, 4096 UFS LU0, 0 none */
+	uint32_t sec_count;    /* total blocks (block_size units) of the active LU */
+	uint32_t cid[4];       /* eMMC: raw CMD2 response words; UFS: 0 */
+	uint8_t  bus_width;    /* eMMC: 1 or 8; UFS: 0 */
+	uint8_t  hs;           /* eMMC: high-speed enabled; UFS: 0 */
 	uint16_t rsvd;
 } da_hello_t;
 
@@ -117,6 +126,12 @@ typedef struct __attribute__((packed)) { uint32_t addr; }            da_rreg_t;
 typedef struct __attribute__((packed)) { uint32_t value; }           da_rreg_resp_t;
 typedef struct __attribute__((packed)) { uint32_t addr, value; }     da_wreg_t;
 typedef struct __attribute__((packed)) { uint32_t mode; }            da_reset_t;
+
+/* READ_MEM request: read `len` (<= DA_MAX_CHUNK) bytes from absolute address
+ * `addr`. The device reads via 32-bit MMIO-safe accesses, so it works for ROM
+ * (e.g. the BootROM at 0x20300000) and registers alike. Response payload = the
+ * raw bytes. */
+typedef struct __attribute__((packed)) { uint32_t addr, len; }       da_rmem_t;
 
 /* RESET modes */
 enum {

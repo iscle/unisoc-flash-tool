@@ -27,15 +27,18 @@
 
 /* --- stage-1 descriptor bits --- */
 #define PTE_BLOCK     (1ull << 0)   /* L1 1 GiB / L2 2 MiB block */
-#define PTE_TABLE     (3ull << 0)   /* table descriptor (L1 -> L2) */
+#define PTE_TABLE     (3ull << 0)   /* table descriptor (L1 -> L2, L2 -> L3) */
+#define PTE_PAGE      (3ull << 0)   /* L3 4 KiB page descriptor */
 #define PTE_AF        (1ull << 10)  /* access flag */
 #define PTE_SH_INNER  (3ull << 8)   /* inner shareable (for Normal cacheable) */
 #define PTE_ATTR(i)   (((uint64_t)(i)) << 2)
 
-/* MAIR: attr0 = Device-nGnRnE (0x00), attr1 = Normal WB RW-allocate (0xFF). */
-#define MAIR_VALUE    0xFF00ull
+/* MAIR: attr0 = Device-nGnRnE (0x00), attr1 = Normal WB RW-allocate (0xFF),
+ * attr2 = Normal inner+outer Non-Cacheable (0x44) for DMA-coherent scratch. */
+#define MAIR_VALUE    0x44FF00ull
 #define ATTR_DEVICE   0u
 #define ATTR_NORMAL   1u
+#define ATTR_NC       2u
 
 #define L2_BLK        0x200000ull    /* 2 MiB */
 #define L1_BLK        0x40000000ull  /* 1 GiB */
@@ -63,6 +66,13 @@ static uint64_t *const l1 = l1_tbl;
 static uint64_t *const l2 = l2_tbl;
 #endif
 
+/* When the SoC carves an uncached DMA window out of the cached iRAM block
+ * (UFS on ums9230), the single 2 MiB iRAM block is split into 4 KiB L3 pages
+ * so that window can be Device-nGnRnE while the rest stays Normal cacheable. */
+#ifdef UFS_DMA_BASE
+static uint64_t l3_tbl[512] __attribute__((aligned(4096)));
+#endif
+
 static void build_tables(void)
 {
 	const unsigned gib = (unsigned)(IRAM_PA_BASE >> 30) & 3u;
@@ -78,6 +88,28 @@ static void build_tables(void)
 			(i == blk ? (PTE_SH_INNER | PTE_ATTR(ATTR_NORMAL))
 				  : PTE_ATTR(ATTR_DEVICE));
 	}
+
+#ifdef UFS_DMA_BASE
+	/* Split the iRAM 2 MiB block into 4 KiB L3 pages: every page Normal
+	 * cacheable as before, except [UFS_DMA_BASE, UFS_DMA_BASE+UFS_DMA_SIZE)
+	 * which is mapped Normal Non-Cacheable so UFS DMA descriptors placed there
+	 * are coherent with the CPU -- the controller's writeback is seen with no
+	 * cache maintenance, yet the CPU may still use ordinary (byte/unaligned)
+	 * access patterns on it, unlike Device memory. The window is asserted at
+	 * build time to lie inside this single block. */
+	_Static_assert(((uint64_t)UFS_DMA_BASE & ~(L2_BLK - 1u)) == IRAM_PA_BASE &&
+		       (((uint64_t)UFS_DMA_BASE + UFS_DMA_SIZE - 1u) & ~(L2_BLK - 1u))
+			       == IRAM_PA_BASE,
+		       "UFS_DMA window must lie within the single iRAM 2 MiB block");
+	for (i = 0; i < 512u; i++) {
+		uint64_t pa = IRAM_PA_BASE + (uint64_t)i * 0x1000u;
+		bool nc = (pa >= (uint64_t)UFS_DMA_BASE &&
+			   pa < (uint64_t)UFS_DMA_BASE + UFS_DMA_SIZE);
+		l3_tbl[i] = pa | PTE_PAGE | PTE_AF | PTE_SH_INNER |
+			PTE_ATTR(nc ? ATTR_NC : ATTR_NORMAL);
+	}
+	l2[blk] = (uint64_t)(uintptr_t)l3_tbl | PTE_TABLE;
+#endif
 
 	/* L1: the GiB holding the iRAM points at the L2 table; the other three are
 	 * flat Device blocks (all MMIO windows are Device this way). */

@@ -46,6 +46,18 @@ SECTIONS
 
     _end = .;
 
+    /* The stack is reserved after the region-checked output sections, so the
+     * MEMORY region alone does NOT catch an image+stack that runs past the
+     * iRAM ceiling. Where the ceiling is hard -- ums9230, where it is also the
+     * base of the Non-Cacheable UFS DMA window and an overrun would corrupt
+     * live descriptors -- assert image+stack stay below it. (SoCs without a
+     * hard ceiling keep the historical behaviour of letting the stack sit at
+     * the very top of iRAM.) */
+#ifdef DA_IRAM_HARD_CEIL
+    ASSERT(_end <= DA_IRAM_END,
+           "payload image + stack overflows DA_IRAM_END (iRAM ceiling)")
+#endif
+
     /DISCARD/ : {
         *(.comment)
         *(.note*)

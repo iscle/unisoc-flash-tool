@@ -10,7 +10,7 @@ static uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p) | ((uint64_t)r
 int gpt_load(da_ctx *c, gpt_t *g)
 {
 	uint32_t bs = c->block_size ? c->block_size : 512;
-	uint8_t hdr[512];
+	uint8_t *hdr;
 	uint64_t entry_lba;
 	uint32_t num, esz, area, blks;
 	uint8_t *ent;
@@ -20,18 +20,28 @@ int gpt_load(da_ctx *c, gpt_t *g)
 	memset(g, 0, sizeof(*g));
 	g->block_size = bs;
 
-	/* GPT header lives at LBA 1 of the USER partition (0). */
+	/* GPT header lives at LBA 1 of the USER partition (0). da_read transfers a
+	 * whole logical block, which is 4096 bytes on a UFS user LU (not 512) --
+	 * so the buffer must be block-sized, never a fixed 512-byte array. The GPT
+	 * header occupies the first 92 bytes of that block regardless. */
+	hdr = malloc(bs);
+	if (!hdr)
+		return DA_ERR_IO;
 	rc = da_read(c, 0 /*USER*/, 1, 1, hdr);
-	if (rc != DA_OK)
+	if (rc != DA_OK) {
+		free(hdr);
 		return rc;
+	}
 	if (memcmp(hdr, "EFI PART", 8) != 0) {
 		fprintf(stderr, "gpt: no GPT signature at LBA 1\n");
+		free(hdr);
 		return DA_ERR_PROTO;
 	}
 
 	entry_lba = rd64(hdr + 72);
 	num = rd32(hdr + 80);
 	esz = rd32(hdr + 84);
+	free(hdr);
 	if (esz < 128 || esz > 512 || num == 0 || num > 4096) {
 		fprintf(stderr, "gpt: implausible entries num=%u size=%u\n", num, esz);
 		return DA_ERR_PROTO;

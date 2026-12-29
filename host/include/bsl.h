@@ -24,17 +24,43 @@
 #define BSL_REP_READ_FLASH  0x93
 
 /*
- * Upload `blob` (size bytes) to iRAM `addr` and execute it.
+ * Packet checksum mode. The BootROM ("acts as RomCode") validates USB packets
+ * with CRC-16/XMODEM; the stock FDL1, once running, validates them with the
+ * Spreadtrum 16-bit one's-complement frame sum (frm_chk) instead. Select the
+ * right one for the stage you are talking to before issuing commands.
+ *   BSL_CRC16  - BootROM stage (default)
+ *   BSL_FRMCHK - stock FDL1 stage (FDL1 -> FDL2 transfer)
+ */
+typedef enum { BSL_CRC16 = 0, BSL_FRMCHK = 1 } bsl_crc_mode_t;
+void bsl_set_crc(bsl_crc_mode_t mode);
+
+/* Set the per-transfer timeout in ms (0 restores the 3000ms default). Lower it
+ * for tight connect-retry polling so each silent attempt returns quickly. */
+void bsl_set_timeout(unsigned ms);
+
+/*
+ * Upload `blob` (size bytes) to `addr` and execute it, jumping to `entry`.
  *   chunk        - MIDST_DATA payload size (e.g. 528).
- *   exec_lr_addr - 0 for a plain EXEC_DATA; non-zero uses the BootROM saved-LR
- *                  overwrite (needed only on secure/CID-locked units; on
- *                  SC9832E the slot is 0x4f18). Entry is `addr` itself: this
- *                  payload's _start is linked at DA_LOAD_ADDRESS and carries no
- *                  0x200 image header (unlike the stock signed FDL).
+ *   exec_lr_addr - 0 for a plain EXEC_DATA (the receiving loader decides the
+ *                  entry, e.g. by parsing an image header); non-zero uses the
+ *                  saved-LR overwrite and jumps straight to `entry` (needed on
+ *                  secure/CID-locked units; on SC9832E the BootROM slot is
+ *                  0x4f18). Use `entry` = `addr` + 0x200 for a stock signed
+ *                  FDL image (0x200 DHTB header); `entry` = `addr` for our
+ *                  header-less DA.
  * Returns 0 on success.
  */
+int bsl_load_and_exec_entry(usb_dev_t *d, uint32_t addr, uint32_t entry,
+			    const uint8_t *blob, size_t size, unsigned chunk,
+			    uint32_t exec_lr_addr);
+
+/* Convenience wrapper: entry == addr (header-less payload). */
 int bsl_load_and_exec(usb_dev_t *d, uint32_t addr, const uint8_t *blob,
 		      size_t size, unsigned chunk, uint32_t exec_lr_addr);
+
+/* Liveness probe: send HELLO and a CONNECT, return 0 only if the device ACKs
+ * the CONNECT (i.e. the BootROM BSL is actually answering). Read-only. */
+int bsl_connect(usb_dev_t *d);
 
 /* Debug: stage a blob into iRAM without executing it. Returns 0 on success. */
 int bsl_stage(usb_dev_t *d, uint32_t addr, const uint8_t *blob, size_t size,
