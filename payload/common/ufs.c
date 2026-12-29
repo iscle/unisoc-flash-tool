@@ -35,9 +35,12 @@
  * ring (DUMP_LOG). It is carried as UNVERIFIED-ON-HARDWARE until a UFS unit
  * confirms read AND write.
  *
- * Single transfer slot only: task tag 1, doorbell bit 0, command type 1. The
- * HS-G2+ gear switch is deliberately deferred; the link runs at the default
- * low-speed gear established by the first DME_LINKSTARTUP.
+ * Single transfer slot only: task tag 1, doorbell bit 0, command type 1.
+ *
+ * After device init the link is raised from the default low-speed (PWM-G1) mode
+ * left by DME_LINKSTARTUP to HS-G3 (2 lanes, rate B) via a UniPro power-mode
+ * change (ufs_switch_hs). That step is strictly best-effort: any failure logs
+ * and leaves the proven low-speed link in place, so I/O always works.
  */
 #include "ufs.h"
 #include "ufs_regs.h"
@@ -60,6 +63,7 @@
 				     * log ring from evicting the link lines) */
 #define FDEVINIT_POLLS   2000u      /* fDeviceInit clear poll           */
 #define UA_RETRIES       5u         /* CHECK-CONDITION / UNIT-ATTENTION drains */
+#define TMO_PWRMODE_MS   100u       /* HS power-mode-change completion   */
 
 /* Layout of one candidate arena inside the uncached DMA window. UTRD at the
  * base (1024-byte aligned since every candidate is page aligned), UCD at
@@ -192,6 +196,18 @@ static int dme_set(uint32_t attr, uint32_t val)
 	if (rc != SUCCESS)
 		LOG("ufs: DME_SET attr=%04x val=%x rc=%d\n", attr, val, rc);
 	return rc;
+}
+
+/* DME_GET: the read-back attribute value lands in UCMDARG3. */
+static int dme_get(uint32_t attr, uint32_t *val)
+{
+	int rc = uic_cmd(UIC_DME_GET, attr << 16, 0, 0);
+	if (rc != SUCCESS) {
+		LOG("ufs: DME_GET attr=%04x rc=%d\n", attr, rc);
+		return ERROR;
+	}
+	*val = readl(UFS(UFS_UCMDARG3));
+	return SUCCESS;
 }
 
 /* ------------------------------------------------------ transfer submission */
@@ -580,6 +596,87 @@ static bool probe_base(uint32_t base)
 	return reached;
 }
 
+/* --------------------------------------------------------- HS gear switch */
+
+/* Raise the UniPro link from the default low-speed (PWM-G1) mode established by
+ * DME_LINKSTARTUP to HS-G3, 2 lanes, rate B (the device's known-good operating
+ * mode). Entirely best-effort: on ANY failure it logs and returns, leaving the
+ * proven low-speed link untouched so init and I/O still work. Call after
+ * fDeviceInit and before the first descriptor read. */
+static void ufs_switch_hs(void)
+{
+	uint32_t rxcap = 0, txcap = 0, is = 0, hcs = 0, cnt;
+	uint32_t txg = 0, rxg = 0, txl = 0, rxl = 0, pm = 0;
+
+	/* Only attempt if the link reports an HS capability in both directions. */
+	if (dme_get(PA_MAX_RX_HS_GEAR, &rxcap) != SUCCESS ||
+	    dme_get(PA_TX_HS_CAP, &txcap) != SUCCESS) {
+		LOG("ufs: HS cap read failed, staying at PWM-G1\n");
+		return;
+	}
+	LOG("ufs: HS caps rx=%x tx=%x\n", rxcap, txcap);
+	if (rxcap == 0 || txcap == 0) {
+		LOG("ufs: no HS capability, staying at PWM-G1\n");
+		return;
+	}
+
+	/* Target mode: HS-G3, 2 lanes, rate B, terminated, FAST in both dirs. */
+	dme_set(PA_TXGEAR, UFS_HS_GEAR);
+	dme_set(PA_RXGEAR, UFS_HS_GEAR);
+	dme_set(PA_ACTIVETXDATALANES, UFS_HS_LANES);
+	dme_set(PA_ACTIVERXDATALANES, UFS_HS_LANES);
+	dme_set(PA_HSSERIES, HS_SERIES_B);
+	dme_set(PA_TXTERMINATION, 1);
+	dme_set(PA_RXTERMINATION, 1);
+
+	/* Power-mode-change local timing (JEDEC/mainline standard values). */
+	dme_set(PA_PWRMODEUSERDATA0, PWR_DL_FC0_PROT_TO);
+	dme_set(PA_PWRMODEUSERDATA1, PWR_DL_TC0_REPLAY_TO);
+	dme_set(PA_PWRMODEUSERDATA2, PWR_DL_AFC0_REQ_TO);
+	dme_set(PA_PWRMODEUSERDATA3, 0);
+	dme_set(PA_PWRMODEUSERDATA4, 0);
+	dme_set(PA_PWRMODEUSERDATA5, 0);
+	dme_set(DME_LOCAL_FC0_PROT_TO, PWR_DL_FC0_PROT_TO);
+	dme_set(DME_LOCAL_TC0_REPLAY_TO, PWR_DL_TC0_REPLAY_TO);
+	dme_set(DME_LOCAL_AFC0_REQ_TO, PWR_DL_AFC0_REQ_TO);
+
+	/* Writing PA_PWRMode triggers the change; its completion is signalled by
+	 * IS.UPMS (not the UIC-command-complete bit), so clear UPMS first. */
+	writel(IS_UPMS, UFS(UFS_IS));
+	if (dme_set(PA_PWRMODE, PWRMODE_FAST_FAST) != SUCCESS) {
+		LOG("ufs: PA_PWRMode set failed, staying at PWM-G1\n");
+		return;
+	}
+
+	for (cnt = TMO_PWRMODE_MS; cnt; cnt--) {
+		is = readl(UFS(UFS_IS));
+		if (is & IS_UPMS)
+			break;
+		mdelay(1);
+	}
+	hcs = readl(UFS(UFS_HCS));
+	if (!(is & IS_UPMS)) {
+		LOG("ufs: HS switch no UPMS (hcs=%08x is=%08x), staying at PWM-G1\n",
+		    hcs, is);
+		return;
+	}
+	writel(IS_UPMS, UFS(UFS_IS));                    /* W1C ack */
+	if (HCS_UPMCRS(hcs) != UPMCRS_PWR_LOCAL) {
+		LOG("ufs: HS switch failed UPMCRS=%u (hcs=%08x is=%08x), staying "
+		    "at PWM-G1\n", HCS_UPMCRS(hcs), hcs, is);
+		return;
+	}
+
+	/* Report the granted mode read back from the link. */
+	dme_get(PA_TXGEAR, &txg);
+	dme_get(PA_RXGEAR, &rxg);
+	dme_get(PA_ACTIVETXDATALANES, &txl);
+	dme_get(PA_ACTIVERXDATALANES, &rxl);
+	dme_get(PA_PWRMODE, &pm);
+	LOG("ufs: gear now tx=g%u rx=g%u lanes=%u/%u rate=B pwrmode=%02x\n",
+	    txg, rxg, txl, rxl, pm);
+}
+
 /* ---------------------------------------------------------------- init */
 
 int ufs_init(void)
@@ -690,6 +787,11 @@ int ufs_init(void)
 	LOG("ufs: NOP ok\n");
 	if (ufs_device_init() != SUCCESS)
 		return ERROR;
+
+	/* Raise the link to HS now that the device is up. Best-effort: on any
+	 * failure it logs and leaves the proven low-speed link in place, so the
+	 * descriptor read and all I/O below still run. */
+	ufs_switch_hs();
 
 	/* Identify LU0 and confirm it is ready. */
 	if (ufs_read_unit_desc(0) != SUCCESS)

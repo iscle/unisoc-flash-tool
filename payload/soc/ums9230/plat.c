@@ -215,14 +215,21 @@ void ufs_phy_init(void)
 	clrbits32(REG_AP_APB_UFS_RST, BIT_UFS_CTRL_RESET);
 	udelay(10);
 
-	/* 8) Chip-version-1 M-PHY trim (this unit reads chip version 1). The
-	 *    FDL2-only HS efuse trim is intentionally skipped: the link stays at
-	 *    the default low-speed gear for now. */
+	/* 8) Chip-version-1 M-PHY trim (this unit reads chip version 1). */
 	if (readl(REG_AON_CHIP_VER) == UFS_CHIP_VER_V1) {
 		updbits32(UFS_MPHY_L0 + UFS_MPHY_O_048, 0xFF0000u, 0xD80000u);
 		setbits32(UFS_MPHY_L0 + UFS_MPHY_O_04C, 0x2000u);
 		LOG("plat: ufs mphy chip-v1 trim applied\n");
 	}
+
+	/* 9) FDL2-only HS M-PHY trim. The proven low-speed path ran without it,
+	 *    but the high-speed power-mode switch needs the efuse-derived analog
+	 *    calibration, so apply it here (before link startup, like the vendor
+	 *    FDL2) so a later HS gear change has valid PHY settings. See
+	 *    REG_UFS_ANA_HS_TRIM: this is the Note56X efuse value and is
+	 *    unit-specific. Harmless at the default low speed. */
+	updbits32(REG_UFS_ANA_HS_TRIM, MSK_UFS_ANA_HS_TRIM, VAL_UFS_ANA_HS_TRIM);
+	LOG("plat: ufs mphy hs trim=%03x applied\n", VAL_UFS_ANA_HS_TRIM);
 
 	LOG("plat: ufs phy init done\n");
 }

@@ -219,6 +219,17 @@
 #define UFS_ANA_BASE            0x64560000u
 #define REG_UFS_ANA_EN          (UFS_ANA_BASE + 0x0068u)    /* 0x64560068 */
 #define BIT_UFS_ANA_EN          BIT(3)        /* clear-then-set enable pulse  */
+
+/* FDL2-only high-speed M-PHY trim (a 12-bit swing/termination calibration the
+ * low-speed path skips). The value is efuse-derived: on the DOOGEE Note56X Pro
+ * reference unit, efuse block 45 = 0x72780A88 yields trim 0x8A8. We do not yet
+ * have a clean-room runtime efuse read + derivation, so this is carried as the
+ * known Note56X value -- UNIT-SPECIFIC; a different qogirl6 unit may need a
+ * different trim (TODO: read efuse block 45 and derive at runtime). The vendor
+ * FDL2 always applies it, so it is safe at the default low speed too. */
+#define REG_UFS_ANA_HS_TRIM     (UFS_ANA_BASE + 0x0058u)    /* 0x64560058 */
+#define MSK_UFS_ANA_HS_TRIM     0xFFFu
+#define VAL_UFS_ANA_HS_TRIM     0x8A8u
 /* Two M-PHY data lanes; lane1 = lane0 + 0x800. plat.c replays the SPL's
  * per-lane register writes at these offsets (vendor field names unknown, so
  * identified by offset; the operation is documented at each write site). */

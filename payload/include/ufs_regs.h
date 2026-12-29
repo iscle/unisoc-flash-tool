@@ -74,6 +74,44 @@
 #define PA_LOCAL_TX_LCC_ENABLE      0x155eu   /* set 0: disable LCC          */
 #define VS_DEBUG_SAVE_CONFIG_TIME   0xd0a0u   /* set 0x13 (vendor-specific)  */
 
+/* UniPro PA attributes for the HS power-mode change (bring-up doc section 6). */
+#define PA_ACTIVETXDATALANES        0x1560u   /* active TX lanes             */
+#define PA_TX_HS_CAP                0x1561u   /* TX HS capability (DME_GET)  */
+#define PA_TXGEAR                   0x1568u   /* target TX gear              */
+#define PA_TXTERMINATION            0x1569u   /* 1 = terminated (HS)         */
+#define PA_HSSERIES                 0x156au   /* HS rate series (2 = rate B) */
+#define PA_PWRMODE                  0x1571u   /* write triggers the change   */
+#define PA_ACTIVERXDATALANES        0x1580u   /* active RX lanes             */
+#define PA_MAX_RX_HS_GEAR           0x1581u   /* RX HS capability (DME_GET)  */
+#define PA_RXGEAR                   0x1583u   /* target RX gear              */
+#define PA_RXTERMINATION            0x1584u   /* 1 = terminated (HS)         */
+#define PA_PWRMODEUSERDATA0         0x15b0u   /* power-mode-change timing[0] */
+#define PA_PWRMODEUSERDATA1         0x15b1u
+#define PA_PWRMODEUSERDATA2         0x15b2u
+#define PA_PWRMODEUSERDATA3         0x15b3u
+#define PA_PWRMODEUSERDATA4         0x15b4u
+#define PA_PWRMODEUSERDATA5         0x15b5u
+#define DME_LOCAL_FC0_PROT_TO       0xd041u   /* DL FC0 protection timeout   */
+#define DME_LOCAL_TC0_REPLAY_TO     0xd042u   /* DL TC0 replay timeout       */
+#define DME_LOCAL_AFC0_REQ_TO       0xd043u   /* DL AFC0 request timeout     */
+
+/* PA_PWRMode value: low nibble = TX mode, high nibble = RX mode. FAST = 1. */
+#define PWRMODE_FAST_FAST           0x11u
+#define HS_SERIES_B                 2u        /* rate B (observed operating)  */
+#define UFS_HS_GEAR                 3u        /* HS-G3 (device known-good)    */
+#define UFS_HS_LANES                2u        /* 2 data lanes                 */
+
+/* JEDEC/mainline-standard DL power-mode-change local timing values (shared by
+ * PA_PWRModeUserData0..2 and the DME_Local FC0/TC0/AFC0 timeouts). */
+#define PWR_DL_FC0_PROT_TO          0x1fffu   /* 8191                        */
+#define PWR_DL_TC0_REPLAY_TO        0xffffu   /* 65535                       */
+#define PWR_DL_AFC0_REQ_TO          0x7fffu   /* 32767                       */
+
+/* IS (0x20) power-mode-change completion + HCS (0x30) result field. */
+#define IS_UPMS          BIT(4)    /* UIC power-mode-change completion       */
+#define HCS_UPMCRS(h)    (((h) >> 8) & 7u)    /* UIC pwr-mode change status  */
+#define UPMCRS_PWR_LOCAL 1u                    /* change succeeded locally    */
+
 /* ---- UPIU ------------------------------------------------------------- */
 /* Transaction type (UPIU byte 0) */
 #define UPIU_NOP_OUT     0x00u
