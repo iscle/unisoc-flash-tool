@@ -105,6 +105,15 @@ static void build_tables(void)
 		uint64_t pa = IRAM_PA_BASE + (uint64_t)i * 0x1000u;
 		bool nc = (pa >= (uint64_t)UFS_DMA_BASE &&
 			   pa < (uint64_t)UFS_DMA_BASE + UFS_DMA_SIZE);
+#if defined(UFS_DATA_CACHED) && UFS_DATA_CACHED
+		/* The cached UFS bulk-data bounce is a WB slice carved back out of
+		 * the NC window (fast CPU copy/CRC; the DMA sees physical SRAM, and
+		 * ufs.c does explicit clean/invalidate around each transfer). With
+		 * UFS_DATA_CACHED=0 the whole window stays NC automatically. */
+		if (pa >= (uint64_t)DA_UFS_DATA_ADDR &&
+		    pa < (uint64_t)DA_UFS_DATA_ADDR + DA_EMMC_STAGE)
+			nc = false;
+#endif
 		l3_tbl[i] = pa | PTE_PAGE | PTE_AF | PTE_SH_INNER |
 			PTE_ATTR(nc ? ATTR_NC : ATTR_NORMAL);
 	}

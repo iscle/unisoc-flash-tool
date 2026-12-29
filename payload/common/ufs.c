@@ -17,12 +17,16 @@
  * region not being where the UFS master actually completes. This revision
  * removes BOTH as variables in a single on-hardware pass:
  *
- *   - DMA memory is UNCACHED. The descriptor lists (UTRD/UTMRD), the command
- *     descriptor (UCD) and the SCSI data bounce all live in a dedicated window
+ *   - DESCRIPTOR memory is UNCACHED. The descriptor lists (UTRD/UTMRD) and the
+ *     command descriptor (UCD) live in a dedicated window
  *     [UFS_DMA_BASE, UFS_DMA_BASE+UFS_DMA_SIZE) that mmu.c maps Normal
  *     Non-Cacheable. The controller's writeback is therefore always visible to
  *     the CPU with no cache maintenance, and -- unlike Device memory -- the CPU
- *     may still use ordinary byte/unaligned access patterns on it.
+ *     may still use ordinary byte/unaligned access patterns on it. (The BULK
+ *     DATA bounce s_data is the exception: when UFS_DATA_CACHED it is a CACHED
+ *     buffer with explicit cache maintenance in scsi_rw10, because the CPU copy
+ *     out of uncached iRAM at ~3 MB/s was the throughput bottleneck. No
+ *     completion status is read from s_data, so only CPU-side speed changes.)
  *
  *   - The descriptor base is SWEPT, not hardcoded. ufs_init() probes several
  *     page-aligned bases across the window (all above the DA image and inside
@@ -35,14 +39,18 @@
  * ring (DUMP_LOG). It is carried as UNVERIFIED-ON-HARDWARE until a UFS unit
  * confirms read AND write.
  *
- * Single transfer slot only: task tag 1, doorbell bit 0, command type 1. The
- * HS-G2+ gear switch is deliberately deferred; the link runs at the default
- * low-speed gear established by the first DME_LINKSTARTUP.
+ * Single transfer slot only: task tag 1, doorbell bit 0, command type 1.
+ *
+ * After device init the link is raised from the default low-speed (PWM-G1) mode
+ * left by DME_LINKSTARTUP to HS-G3 (2 lanes, rate B) via a UniPro power-mode
+ * change (ufs_switch_hs). That step is strictly best-effort: any failure logs
+ * and leaves the proven low-speed link in place, so I/O always works.
  */
 #include "ufs.h"
 #include "ufs_regs.h"
 #include "common.h"
 #include "config.h"
+#include "cache.h"
 #include "plat.h"
 #include "log.h"
 
@@ -60,42 +68,90 @@
 				     * log ring from evicting the link lines) */
 #define FDEVINIT_POLLS   2000u      /* fDeviceInit clear poll           */
 #define UA_RETRIES       5u         /* CHECK-CONDITION / UNIT-ATTENTION drains */
+#define TMO_PWRMODE_MS   100u       /* HS power-mode-change completion   */
+
+/* Default the data-cache toggle off if the SoC did not opt in (keeps the
+ * proven uncached in-arena bounce for any future UFS SoC that has not vetted
+ * cached-DMA coherency for the UFS master). ums9230 defines it = 1 in soc.h. */
+#ifndef UFS_DATA_CACHED
+#define UFS_DATA_CACHED  0
+#endif
 
 /* Layout of one candidate arena inside the uncached DMA window. UTRD at the
  * base (1024-byte aligned since every candidate is page aligned), UCD at
- * +0x400 (128-byte aligned, 0x480 long so it ends at +0x880), an 18-byte
+ * +0x400 (128-byte aligned, 0x480 long so it ends at +0x880) and an 18-byte
  * REQUEST SENSE buffer at +0x900 (its own slot so a sense fetch during a retry
- * never clobbers staged write data), and the SCSI data bounce at +0x1000. The
- * UTMRD (task-management list, required by the controller but otherwise
- * unused) sits alone in the window's top page, clear of every candidate. */
+ * never clobbers staged write data). The bulk SCSI data bounce (s_data) is
+ * DA_EMMC_STAGE bytes (8 KiB) -- one proto staging transfer, not a whole chunk:
+ * do_read/do_write loop over the chunk in staging units. When UFS_DATA_CACHED
+ * it lives in CACHED iRAM at DA_UFS_DATA_ADDR (fast CPU copy/CRC; the per-byte
+ * copy out of uncached iRAM at ~3 MB/s was the throughput bottleneck); when 0 it
+ * sits at arena +0x1000, uncached like the descriptors. The UTMRD (task-mgmt
+ * list, required but unused) sits alone in the window's top page. */
 #define UFS_UCD_OFF      0x400u
 #define UFS_SENSE_OFF    0x900u
 #define UFS_DATA_OFF     0x1000u
-#define UFS_DATA_BYTES   DA_MAX_CHUNK                       /* 8 KiB bounce */
+#define UFS_DATA_BYTES   DA_EMMC_STAGE                      /* 8 KiB bounce (one stage) */
 #define UFS_UTMRD_ADDR   (UFS_DMA_BASE + UFS_DMA_SIZE - 0x1000u)
 
-/* Reachability-sweep candidate descriptor bases (absolute values depend on
- * UFS_DMA_BASE = DA_IRAM_END = 0x65012000: 0x65012000, 0x65013000, 0x65016000,
- * 0x6501a000, 0x6501e000). Test #1's cached descriptors never got a writeback;
- * these probe several uncached SRAM offsets and the first the controller
- * completes into wins (test #2: the lowest, 0x65012000, works -- it was cache,
- * not reachability). Each needs a 0x3000 arena (descriptors + bounce) that
- * stays below the UTMRD page; the top candidate + 0x3000 == UFS_UTMRD_ADDR, so
- * the list is exhaustive for a 64 KiB window. */
+/* Reachability-sweep candidate descriptor bases. Test #1's cached descriptors
+ * never got a writeback; these probe uncached SRAM offsets and the first the
+ * controller completes a NOP into wins (test #2: the lowest, 0x65012000, works
+ * -- it was cache, not reachability). Candidate 0 (0x65012000) is adopted on
+ * this unit and the sweep breaks on the first success. In the UNCACHED-bounce
+ * build a second candidate (0x65013000) is a fallback; in the CACHED build that
+ * page IS the fixed data bounce (DA_UFS_DATA_ADDR = 0x65013000), so it is
+ * excluded -- probing it would run cached descriptors with no maintenance and,
+ * if adopted, collide with the bounce. */
 static const uint32_t s_cand[] = {
 	UFS_DMA_BASE + 0x0000u,   /* at the DA ceiling (adopted on test #2) */
+#if !UFS_DATA_CACHED
 	UFS_DMA_BASE + 0x1000u,   /* by the vendor SPL's 0x65011800 spot    */
-	UFS_DMA_BASE + 0x4000u,
-	UFS_DMA_BASE + 0x8000u,
-	UFS_DMA_BASE + 0xc000u,
+#endif
 };
+
+/* Build-time layout guards for the hand-packed DMA window + the cached data
+ * bounce + the parked staging buffer: the descriptor arena, the UTMRD, the data
+ * bounce and dmabuf must neither overlap nor overrun the proven-backed 64 KiB
+ * iRAM region above the image. iobuf is NOT here -- it lives in low .bss (USB
+ * DMA cannot reach the high window), bounded by DA_IRAM_HARD_CEIL. */
+_Static_assert(UFS_UTMRD_ADDR + 0x1000u <= UFS_DMA_BASE + UFS_DMA_SIZE,
+	       "UTMRD page falls outside the DMA window");
+#if UFS_DATA_CACHED
+/* The cached bounce is a WB slice carved inside the NC window at the page right
+ * after the descriptor arena -- exactly where PR #1's hardware-proven uncached
+ * bounce sat, so the controller provably reaches it (mmu.c maps these pages WB;
+ * the DMA sees physical SRAM regardless). */
+_Static_assert(DA_UFS_DATA_ADDR == UFS_DMA_BASE + UFS_DATA_OFF,
+	       "cached UFS data bounce must follow the descriptor page");
+_Static_assert((DA_UFS_DATA_ADDR & 0xfffu) == 0u && (UFS_DATA_BYTES & 0xfffu) == 0u,
+	       "cached UFS data bounce must occupy whole 4 KiB pages");
+_Static_assert(DA_UFS_DATA_ADDR + UFS_DATA_BYTES <= UFS_UTMRD_ADDR,
+	       "cached UFS data bounce overruns the UTMRD page");
+#else
+_Static_assert((UFS_DMA_BASE + 0x1000u) + UFS_DATA_OFF + UFS_DATA_BYTES
+		       <= UFS_UTMRD_ADDR,
+	       "top candidate arena overruns the UTMRD page");
+#endif
+#ifdef DA_DMABUF_ADDR
+_Static_assert(UFS_DMA_BASE + UFS_DMA_SIZE <= DA_DMABUF_ADDR,
+	       "uncached DMA window overlaps the parked staging buffer");
+_Static_assert(DA_DMABUF_ADDR + DA_EMMC_STAGE <= UFS_DMA_BASE + 0x10000u,
+	       "parked staging buffer overruns the 64 KiB iRAM safe top");
+#endif
 
 static ufs_info_t s_info;
 static bool       s_ready;
+/* Sticky: set once an HS switch is left uncertain, so this and every later
+ * init re-establish and keep the proven PWM-G1 link instead of retrying HS. */
+static bool       s_hs_disabled;
 
-/* Live pointers into the uncached window. s_utrd/s_ucd/s_data follow the
- * adopted (or currently-probed) base; the UTMRD is fixed. No cache maintenance
- * is ever done on these -- the mapping is Non-Cacheable. */
+/* Live pointers. s_utrd/s_ucd/s_sense follow the adopted (or currently-probed)
+ * base and the UTMRD is fixed -- all in the uncached window, so no cache
+ * maintenance is ever done on them (the mapping is Non-Cacheable). s_data (the
+ * bulk SCSI bounce) is the exception: when UFS_DATA_CACHED it is a fixed CACHED
+ * buffer and scsi_rw10 does explicit cache maintenance around every transfer;
+ * when 0 it is base-relative in the uncached arena like the rest. */
 static volatile ufs_utrd_t  *s_utrd;
 static volatile ufs_ucd_t   *s_ucd;
 static volatile uint8_t     *s_data;
@@ -141,13 +197,17 @@ static uint32_t hi32(const volatile void *p)
 	return (uint32_t)((uint64_t)(uintptr_t)p >> 32);
 }
 
-/* Point the live descriptor pointers at a candidate arena base. */
+/* Point the live descriptor pointers at a candidate arena base. The bulk data
+ * bounce s_data is bound here only in the uncached-arena mode; when
+ * UFS_DATA_CACHED it is a fixed cached buffer set once in ufs_init. */
 static void bind_base(uint32_t base)
 {
 	s_utrd  = (volatile ufs_utrd_t *)(uintptr_t)base;
 	s_ucd   = (volatile ufs_ucd_t  *)(uintptr_t)(base + UFS_UCD_OFF);
 	s_sense = (volatile uint8_t    *)(uintptr_t)(base + UFS_SENSE_OFF);
+#if !UFS_DATA_CACHED
 	s_data  = (volatile uint8_t    *)(uintptr_t)(base + UFS_DATA_OFF);
+#endif
 }
 
 /* ------------------------------------------------------------- UIC / DME */
@@ -194,6 +254,31 @@ static int dme_set(uint32_t attr, uint32_t val)
 	return rc;
 }
 
+/* DME_GET: the read-back attribute value lands in UCMDARG3. */
+static int dme_get(uint32_t attr, uint32_t *val)
+{
+	int rc = uic_cmd(UIC_DME_GET, attr << 16, 0, 0);
+	if (rc != SUCCESS) {
+		LOG("ufs: DME_GET attr=%04x rc=%d\n", attr, rc);
+		return ERROR;
+	}
+	*val = readl(UFS(UFS_UCMDARG3));
+	return SUCCESS;
+}
+
+/* DME_PEER_GET: read an attribute from the *device* side of the link (used to
+ * learn the peer's max HS gear before a power-mode change). Same ARG3 result. */
+static int dme_peer_get(uint32_t attr, uint32_t *val)
+{
+	int rc = uic_cmd(UIC_DME_PEER_GET, attr << 16, 0, 0);
+	if (rc != SUCCESS) {
+		LOG("ufs: DME_PEER_GET attr=%04x rc=%d\n", attr, rc);
+		return ERROR;
+	}
+	*val = readl(UFS(UFS_UCMDARG3));
+	return SUCCESS;
+}
+
 /* ------------------------------------------------------ transfer submission */
 
 /* Program the single UTRD slot, ring the doorbell, wait for completion and
@@ -201,9 +286,11 @@ static int dme_set(uint32_t attr, uint32_t val)
  * SCSI data buffer reached through the PRDT; descriptor reads pass data_len=0
  * (their data comes back in the command descriptor's response area).
  *
- * The descriptors and bounce are Non-Cacheable, so there is no clean/invalidate
- * here -- only dsb() barriers to order the descriptor writes before the MMIO
- * doorbell and to order the completion reads after the doorbell clears. */
+ * The descriptors are Non-Cacheable, so there is no clean/invalidate here --
+ * only dsb() barriers to order the descriptor writes before the MMIO doorbell
+ * and the completion reads after the doorbell clears. Any cache maintenance for
+ * a cached `data` buffer is the caller's responsibility (scsi_rw10 brackets the
+ * call), and the dsb() in dcache_*()/here orders it against the doorbell. */
 static int utp_exec(uint32_t dw0, uint16_t rsp_len_dw,
 		    volatile void *data, uint32_t data_len)
 {
@@ -476,11 +563,17 @@ static int scsi_rw10(uint8_t lun, uint32_t lba, uint32_t count,
 		return ERROR;
 	}
 
-	/* Stage write data through the uncached bounce once, before the first
-	 * attempt. REQUEST SENSE on a retry targets the separate sense slot, so
-	 * the staged WRITE payload in s_data survives across retries. */
-	if (is_write)
+	/* Stage write data through the bounce once, before the first attempt.
+	 * REQUEST SENSE on a retry targets the separate sense slot, so the staged
+	 * WRITE payload in s_data survives across retries. When s_data is cached,
+	 * clean it to RAM so the UFS DMA reads committed data (the CPU does not
+	 * touch s_data again in the write loop, so one clean covers every retry). */
+	if (is_write) {
 		memcpy((void *)s_data, buf, bytes);
+#if UFS_DATA_CACHED
+		dcache_clean((void *)s_data, bytes);
+#endif
+	}
 
 	/* A UNIT ATTENTION can also surface on the first data access; drain and
 	 * retry the same way as TUR. */
@@ -497,14 +590,26 @@ static int scsi_rw10(uint8_t lun, uint32_t lba, uint32_t count,
 		be32(&cdb[2], lba);
 		be16(&cdb[7], (uint16_t)count);
 
+#if UFS_DATA_CACHED
+		/* READ: drop any stale/clean lines so the DMA fill is not shadowed and
+		 * no line evicts over it (re-done each retry: a drain re-DMAs). */
+		if (!is_write)
+			dcache_clean_inval((void *)s_data, bytes);
+#endif
 		if (utp_exec(is_write ? UTRD_DW0_WRITE : UTRD_DW0_READ,
 			     RSP_LEN_SCSI_DW, s_data, bytes) != SUCCESS)
 			return ERROR;
 
 		cls = scsi_rsp_class();
 		if (cls == 0) {
-			if (!is_write)
+			if (!is_write) {
+#if UFS_DATA_CACHED
+				/* Invalidate before the CPU reads, so the copy out sees
+				 * the DMA'd RAM, not a stale cached copy. */
+				dcache_inval((void *)s_data, bytes);
+#endif
 				memcpy(buf, (void *)s_data, bytes);
+			}
 			return SUCCESS;
 		}
 		if (cls != 1) {
@@ -580,25 +685,132 @@ static bool probe_base(uint32_t base)
 	return reached;
 }
 
+/* --------------------------------------------------------- HS gear switch */
+
+/* Result of ufs_switch_hs(). */
+enum { HS_BROKEN = -1, HS_SWITCHED = 0, HS_SKIPPED = 1 };
+
+/* Raise the UniPro link from the default low-speed (PWM-G1) mode established by
+ * DME_LINKSTARTUP toward HS-G3, 2 lanes, rate B. Capability-gated: reads the
+ * LOCAL and PEER max RX HS gear (PA_MAXRXHSGEAR via DME_GET + DME_PEER_GET) and
+ * the connected lane counts, then targets min(G3, local, peer) gear over
+ * min(2, connected) lanes -- so a device below G3, or with one lane, is never
+ * forced into an impossible mode. Returns:
+ *   HS_SKIPPED  -- declined BEFORE triggering the change; link untouched, safe.
+ *   HS_SWITCHED -- the power-mode change completed; link now at HS.
+ *   HS_BROKEN   -- the change was triggered but did not complete cleanly; the
+ *                  link state is uncertain and the caller MUST re-init to
+ *                  recover a known-good low-speed link.
+ * Call after fDeviceInit and before the first descriptor read. */
+static int ufs_switch_hs(void)
+{
+	uint32_t lgear = 0, pgear = 0, ctxl = 0, crxl = 0, is = 0, hcs = 0, cnt;
+	uint32_t txg = 0, rxg = 0, txl = 0, rxl = 0, pm = 0, gear, lanes;
+
+	/* Max HS gear the local PHY supports -- required. */
+	if (dme_get(PA_MAXRXHSGEAR, &lgear) != SUCCESS) {
+		LOG("ufs: HS local gear-cap read failed, staying at PWM-G1\n");
+		return HS_SKIPPED;
+	}
+	/* Peer (device) max HS gear -- best-effort: if DME_PEER_GET is unsupported
+	 * or times out, fall back to the local cap rather than forgoing HS. */
+	if (dme_peer_get(PA_MAXRXHSGEAR, &pgear) != SUCCESS) {
+		LOG("ufs: HS peer gear-cap read failed, using local cap only\n");
+		pgear = lgear;
+	}
+	if (lgear == 0 || pgear == 0) {
+		LOG("ufs: no HS capability (local=%u peer=%u), staying at PWM-G1\n",
+		    lgear, pgear);
+		return HS_SKIPPED;
+	}
+	gear = UFS_HS_GEAR;
+	if (gear > lgear)
+		gear = lgear;
+	if (gear > pgear)
+		gear = pgear;
+
+	/* Connected lane counts bound how many lanes we may activate. */
+	(void)dme_get(PA_CONNECTEDTXDATALANES, &ctxl);
+	(void)dme_get(PA_CONNECTEDRXDATALANES, &crxl);
+	lanes = UFS_HS_LANES;
+	if (ctxl && lanes > ctxl)
+		lanes = ctxl;
+	if (crxl && lanes > crxl)
+		lanes = crxl;
+	if (lanes == 0)
+		lanes = 1;
+	LOG("ufs: HS caps gear local=%u peer=%u lanes tx=%u rx=%u -> target g%u x%u\n",
+	    lgear, pgear, ctxl, crxl, gear, lanes);
+
+	/* Target mode: HS-G<gear>, <lanes> lanes, rate B, terminated, FAST both. */
+	dme_set(PA_TXGEAR, gear);
+	dme_set(PA_RXGEAR, gear);
+	dme_set(PA_ACTIVETXDATALANES, lanes);
+	dme_set(PA_ACTIVERXDATALANES, lanes);
+	dme_set(PA_HSSERIES, HS_SERIES_B);
+	dme_set(PA_TXTERMINATION, 1);
+	dme_set(PA_RXTERMINATION, 1);
+
+	/* Power-mode-change local timing (JEDEC/mainline standard values). */
+	dme_set(PA_PWRMODEUSERDATA0, PWR_DL_FC0_PROT_TO);
+	dme_set(PA_PWRMODEUSERDATA1, PWR_DL_TC0_REPLAY_TO);
+	dme_set(PA_PWRMODEUSERDATA2, PWR_DL_AFC0_REQ_TO);
+	dme_set(PA_PWRMODEUSERDATA3, 0);
+	dme_set(PA_PWRMODEUSERDATA4, 0);
+	dme_set(PA_PWRMODEUSERDATA5, 0);
+	dme_set(DME_LOCAL_FC0_PROT_TO, PWR_DL_FC0_PROT_TO);
+	dme_set(DME_LOCAL_TC0_REPLAY_TO, PWR_DL_TC0_REPLAY_TO);
+	dme_set(DME_LOCAL_AFC0_REQ_TO, PWR_DL_AFC0_REQ_TO);
+
+	/* Writing PA_PWRMode triggers the change; its completion is signalled by
+	 * IS.UPMS (not the UIC-command-complete bit), so clear UPMS first. Any
+	 * failure from here on may have left the link mid-change -> HS_BROKEN. */
+	writel(IS_UPMS, UFS(UFS_IS));
+	if (dme_set(PA_PWRMODE, PWRMODE_FAST_FAST) != SUCCESS) {
+		LOG("ufs: PA_PWRMode set failed -- link uncertain, re-init\n");
+		return HS_BROKEN;
+	}
+
+	for (cnt = TMO_PWRMODE_MS; cnt; cnt--) {
+		is = readl(UFS(UFS_IS));
+		if (is & IS_UPMS)
+			break;
+		mdelay(1);
+	}
+	hcs = readl(UFS(UFS_HCS));
+	if (!(is & IS_UPMS)) {
+		LOG("ufs: HS switch no UPMS (hcs=%08x is=%08x) -- link uncertain, "
+		    "re-init\n", hcs, is);
+		return HS_BROKEN;
+	}
+	writel(IS_UPMS, UFS(UFS_IS));                    /* W1C ack */
+	if (HCS_UPMCRS(hcs) != UPMCRS_PWR_LOCAL) {
+		LOG("ufs: HS switch UPMCRS=%u (hcs=%08x is=%08x) -- link uncertain, "
+		    "re-init\n", HCS_UPMCRS(hcs), hcs, is);
+		return HS_BROKEN;
+	}
+
+	/* Report the granted mode read back from the link. */
+	dme_get(PA_TXGEAR, &txg);
+	dme_get(PA_RXGEAR, &rxg);
+	dme_get(PA_ACTIVETXDATALANES, &txl);
+	dme_get(PA_ACTIVERXDATALANES, &rxl);
+	dme_get(PA_PWRMODE, &pm);
+	LOG("ufs: gear now tx=g%u rx=g%u lanes=%u/%u rate=B pwrmode=%02x\n",
+	    txg, rxg, txl, rxl, pm);
+	return HS_SWITCHED;
+}
+
 /* ---------------------------------------------------------------- init */
 
-int ufs_init(void)
+/* One controller bring-up pass: HCE reset -> UIC ready -> link startup ->
+ * task-mgmt list -> descriptor-base sweep -> NOP -> fDeviceInit. Leaves the
+ * link at the default (PWM-G1) gear. Returns SUCCESS/ERROR; safe to re-run
+ * (the HCE reset fully re-resets the controller). */
+static int ufs_bringup(void)
 {
 	uint32_t cnt, i;
 	bool adopted = false;
-
-	s_ready = false;
-	memset(&s_info, 0, sizeof(s_info));
-
-	s_utmrd = (volatile ufs_utmrd_t *)(uintptr_t)UFS_UTMRD_ADDR;
-	bind_base(s_cand[0]);
-
-	LOG("ufs: init begin base=%08x dma=%08x+%x\n",
-	    (uint32_t)UFS_BASE_ADDR, (uint32_t)UFS_DMA_BASE,
-	    (uint32_t)UFS_DMA_SIZE);
-
-	/* SoC M-PHY + clocks + regulators (per-SoC, like usb_phy_init). */
-	ufs_phy_init();
 
 	/* Controller reset: HCE 0 -> 1, wait until it reads back enabled. */
 	writel(0, UFS(UFS_HCE));
@@ -690,6 +902,51 @@ int ufs_init(void)
 	LOG("ufs: NOP ok\n");
 	if (ufs_device_init() != SUCCESS)
 		return ERROR;
+	return SUCCESS;
+}
+
+int ufs_init(void)
+{
+	int attempt;
+
+	s_ready = false;
+	memset(&s_info, 0, sizeof(s_info));
+
+	s_utmrd = (volatile ufs_utmrd_t *)(uintptr_t)UFS_UTMRD_ADDR;
+#if UFS_DATA_CACHED
+	/* Fixed CACHED bulk-data bounce (maintenance in scsi_rw10); not bound to a
+	 * candidate base. In the uncached-arena fallback bind_base() sets it. */
+	s_data = (volatile uint8_t *)(uintptr_t)DA_UFS_DATA_ADDR;
+#endif
+	bind_base(s_cand[0]);
+
+	LOG("ufs: init begin base=%08x dma=%08x+%x data=%08x%s\n",
+	    (uint32_t)UFS_BASE_ADDR, (uint32_t)UFS_DMA_BASE,
+	    (uint32_t)UFS_DMA_SIZE, (uint32_t)(uintptr_t)s_data,
+	    UFS_DATA_CACHED ? " (cached)" : " (uncached)");
+
+	/* SoC M-PHY + clocks + regulators (per-SoC, like usb_phy_init). Done once;
+	 * a re-init below only re-resets the controller (HCE), which re-establishes
+	 * the link at the default gear -- the M-PHY config persists. */
+	ufs_phy_init();
+
+	/* Bring the controller up, then raise the link to HS. On a clean switch or
+	 * a safe pre-trigger decline the link is good; on HS_BROKEN the link is
+	 * uncertain, so disable HS and re-run the whole bring-up once to recover
+	 * the proven PWM-G1 link. */
+	for (attempt = 0; attempt < 2; attempt++) {
+		int hs;
+
+		if (ufs_bringup() != SUCCESS)
+			return ERROR;
+		if (s_hs_disabled)
+			break;
+		hs = ufs_switch_hs();
+		if (hs != HS_BROKEN)
+			break;
+		s_hs_disabled = true;
+		LOG("ufs: HS switch left link uncertain -- re-init at PWM-G1\n");
+	}
 
 	/* Identify LU0 and confirm it is ready. */
 	if (ufs_read_unit_desc(0) != SUCCESS)
