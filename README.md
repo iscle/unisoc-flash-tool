@@ -14,9 +14,13 @@ vendor BSP code is reused.
 
 | SoC | Codename | Marketed | Status |
 |-----|----------|----------|--------|
-| SC9832E | sharkle | SL8541E | drivers transcribed from BSP; **not yet hardware-verified** |
+| SC9832E | sharkle | SL8541E | brought up on real hardware — USB + eMMC read/write **verified** |
 | UMS512 | sharkl5pro | Tiger T610 / T618 | drivers transcribed from BSP; **not yet hardware-verified** |
-| UMS9230 | qogirl6 | Tiger T606 / T612 / T616 | drivers transcribed from BSP; iRAM load address **unconfirmed** (see `payload/soc/ums9230/soc.mk`); **not yet hardware-verified** |
+| UMS9230 | qogirl6 | Tiger T606 / T612 / T616 | USB bring-up + UFS link-up **verified** on a DOOGEE Note56X Pro; UFS read/write **under active debug**; device is UFS (no eMMC) |
+
+See the per-capability matrix in [`payload/README.md`](payload/README.md#status--what-is-verified-here-vs-on-hardware)
+for exactly what is build-clean vs. exercised on silicon. Verification is
+incremental and the tables are updated as each path is confirmed.
 
 The targets share **all** of the payload logic and the entire host tool.
 They differ only in a per-SoC register header + bring-up file (`payload/soc/<soc>/`):

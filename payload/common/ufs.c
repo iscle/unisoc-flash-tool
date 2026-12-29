@@ -8,19 +8,32 @@
  * -- it is ufs_phy_init() in soc/<SOC>/plat.c, called once at the top of
  * ufs_init(), exactly as usb_init() calls usb_phy_init().
  *
- * NOT YET EXERCISED ON HARDWARE. The register sequence and descriptor layout
- * were reconstructed from the stock qogirl6 UFS SPL + FDL2 and cross-checked
- * against TF-A/U-Boot; it is carried as UNVERIFIED-ON-HARDWARE until a UFS unit
- * (DOOGEE Note56X Pro) confirms read AND write. There is no UART, so every
- * stage and every error is traced to the iRAM log ring (DUMP_LOG).
+ * HARDWARE STATUS. Test #1 on the DOOGEE Note56X Pro proved the M-PHY replay
+ * and DME link startup bring the link UP (HCS device-present, UIC/DME all
+ * ready). BUT with the descriptors in ordinary cached .bss the controller
+ * never wrote completion back: OCS stayed at its 0x0f seed and the response
+ * UPIU stayed all-zero even though the doorbell cleared. Two candidate causes:
+ * the CPU D-cache shadowing the controller's writeback, and the descriptor
+ * region not being where the UFS master actually completes. This revision
+ * removes BOTH as variables in a single on-hardware pass:
  *
- * DMA model. The controller is a bus master with 64-bit addressing (CAP b24),
- * so unlike the eMMC SDMA engine it reaches our iRAM .bss directly -- the
- * descriptors and command descriptor live in ordinary aligned .bss, not at a
- * pinned low address. UFS DMA is NOT cache-coherent with the CA53, so every
- * descriptor/buffer handed to the controller gets explicit cache maintenance
- * around the doorbell (clean before, invalidate after), the same contract the
- * eMMC and USB drivers follow.
+ *   - DMA memory is UNCACHED. The descriptor lists (UTRD/UTMRD), the command
+ *     descriptor (UCD) and the SCSI data bounce all live in a dedicated window
+ *     [UFS_DMA_BASE, UFS_DMA_BASE+UFS_DMA_SIZE) that mmu.c maps Normal
+ *     Non-Cacheable. The controller's writeback is therefore always visible to
+ *     the CPU with no cache maintenance, and -- unlike Device memory -- the CPU
+ *     may still use ordinary byte/unaligned access patterns on it.
+ *
+ *   - The descriptor base is SWEPT, not hardcoded. ufs_init() probes several
+ *     page-aligned bases across the window (all above the DA image and inside
+ *     the MMU-mapped 2 MiB iRAM block) and adopts the first one the controller
+ *     actually completes a NOP into (OCS leaves its seed or a response UPIU
+ *     appears). Each probe logs the post-doorbell UTRLDBR readback so a run
+ *     that still fails tells us whether the doorbell even armed.
+ *
+ * There is no UART, so every stage and every error is traced to the iRAM log
+ * ring (DUMP_LOG). It is carried as UNVERIFIED-ON-HARDWARE until a UFS unit
+ * confirms read AND write.
  *
  * Single transfer slot only: task tag 1, doorbell bit 0, command type 1. The
  * HS-G2+ gear switch is deliberately deferred; the link runs at the default
@@ -28,7 +41,6 @@
  */
 #include "ufs.h"
 #include "ufs_regs.h"
-#include "cache.h"
 #include "common.h"
 #include "config.h"
 #include "plat.h"
@@ -44,31 +56,61 @@
 #define TMO_LINK_MS      100u       /* device-present after linkstartup */
 #define TMO_LIST_MS      100u       /* UTRL/UTMRL ready                 */
 #define TMO_DBELL_US     10000000u  /* one transfer completion (~10 s)  */
-#define NOP_RETRIES      2000u      /* NOP OUT retries while link settles */
+#define NOP_RETRIES      8u         /* NOP OUT retries (small: keep the 4 KiB
+				     * log ring from evicting the link lines) */
 #define FDEVINIT_POLLS   2000u      /* fDeviceInit clear poll           */
+
+/* Layout of one candidate arena inside the uncached DMA window. UTRD at the
+ * base (1024-byte aligned since every candidate is page aligned), UCD at
+ * +0x400 (128-byte aligned, 0x480 long so it ends well before +0x1000), the
+ * SCSI data bounce at +0x1000. The UTMRD (task-management list, required by
+ * the controller but otherwise unused) sits alone in the window's top page,
+ * clear of every candidate. */
+#define UFS_UCD_OFF      0x400u
+#define UFS_DATA_OFF     0x1000u
+#define UFS_DATA_BYTES   DA_MAX_CHUNK                       /* 8 KiB bounce */
+#define UFS_UTMRD_ADDR   (UFS_DMA_BASE + UFS_DMA_SIZE - 0x1000u)
+
+/* Reachability-sweep candidate descriptor bases. Test #1's cached descriptors
+ * at 0x6500d000 never got a writeback; these probe several uncached SRAM
+ * offsets -- the DA ceiling, the vendor SPL's 0x65011800 neighbourhood, and
+ * progressively higher -- and the first the controller completes into wins.
+ * Each needs a 0x3000 arena (descriptors + bounce) that stays below the UTMRD
+ * page; 0x6501c000 + 0x3000 == UFS_UTMRD_ADDR, so the list is exhaustive for a
+ * 64 KiB window. */
+static const uint32_t s_cand[] = {
+	UFS_DMA_BASE + 0x0000u,   /* 0x65010000 -- at the DA ceiling         */
+	UFS_DMA_BASE + 0x1000u,   /* 0x65011000 -- by the SPL's 0x65011800   */
+	UFS_DMA_BASE + 0x4000u,   /* 0x65014000                              */
+	UFS_DMA_BASE + 0x8000u,   /* 0x65018000                              */
+	UFS_DMA_BASE + 0xc000u,   /* 0x6501c000                              */
+};
 
 static ufs_info_t s_info;
 static bool       s_ready;
 
-/* DMA descriptors in our own cached iRAM .bss. Each is aligned to its UFSHCI
- * base requirement AND owns whole 64-byte cache lines so a neighbouring live
- * variable never shares an invalidated line:
- *   - the UTP transfer request list base must be 1024-byte aligned,
- *   - the command descriptor (UCD) base must be 128-byte aligned,
- *   - the UTP task-management list base must be 1024-byte aligned. */
-static ufs_utrd_t  s_utrd  __attribute__((aligned(1024)));
-static ufs_utmrd_t s_utmrd __attribute__((aligned(1024)));
-static ufs_ucd_t   s_ucd   __attribute__((aligned(128)));
+/* Live pointers into the uncached window. s_utrd/s_ucd/s_data follow the
+ * adopted (or currently-probed) base; the UTMRD is fixed. No cache maintenance
+ * is ever done on these -- the mapping is Non-Cacheable. */
+static volatile ufs_utrd_t  *s_utrd;
+static volatile ufs_ucd_t   *s_ucd;
+static volatile uint8_t     *s_data;
+static volatile ufs_utmrd_t *s_utmrd;
+
+/* UTRLDBR read back immediately after the doorbell write -- the single most
+ * diagnostic value: if it is 0 the slot never armed; if it is 1 and later
+ * clears with no writeback the completion DMA is landing elsewhere. */
+static uint32_t s_last_dbr;
 
 /* -------------------------------------------------- big-endian UPIU fields */
 
-static void be16(uint8_t *p, uint16_t v)
+static void be16(volatile uint8_t *p, uint16_t v)
 {
 	p[0] = (uint8_t)(v >> 8);
 	p[1] = (uint8_t)v;
 }
 
-static void be32(uint8_t *p, uint32_t v)
+static void be32(volatile uint8_t *p, uint32_t v)
 {
 	p[0] = (uint8_t)(v >> 24);
 	p[1] = (uint8_t)(v >> 16);
@@ -76,7 +118,7 @@ static void be32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)v;
 }
 
-static uint64_t be64_rd(const uint8_t *p)
+static uint64_t be64_rd(const volatile uint8_t *p)
 {
 	uint64_t v = 0;
 	int i;
@@ -85,10 +127,21 @@ static uint64_t be64_rd(const uint8_t *p)
 	return v;
 }
 
-static uint32_t lo32(const void *p) { return (uint32_t)(uintptr_t)p; }
-static uint32_t hi32(const void *p)
+static uint32_t lo32(const volatile void *p)
+{
+	return (uint32_t)(uintptr_t)p;
+}
+static uint32_t hi32(const volatile void *p)
 {
 	return (uint32_t)((uint64_t)(uintptr_t)p >> 32);
+}
+
+/* Point the live descriptor pointers at a candidate arena base. */
+static void bind_base(uint32_t base)
+{
+	s_utrd = (volatile ufs_utrd_t *)(uintptr_t)base;
+	s_ucd  = (volatile ufs_ucd_t  *)(uintptr_t)(base + UFS_UCD_OFF);
+	s_data = (volatile uint8_t    *)(uintptr_t)(base + UFS_DATA_OFF);
 }
 
 /* ------------------------------------------------------------- UIC / DME */
@@ -140,9 +193,13 @@ static int dme_set(uint32_t attr, uint32_t val)
 /* Program the single UTRD slot, ring the doorbell, wait for completion and
  * return the Overall Command Status. `data`/`data_len` describe an optional
  * SCSI data buffer reached through the PRDT; descriptor reads pass data_len=0
- * (their data comes back in the command descriptor's response area). */
+ * (their data comes back in the command descriptor's response area).
+ *
+ * The descriptors and bounce are Non-Cacheable, so there is no clean/invalidate
+ * here -- only dsb() barriers to order the descriptor writes before the MMIO
+ * doorbell and to order the completion reads after the doorbell clears. */
 static int utp_exec(uint32_t dw0, uint16_t rsp_len_dw,
-		    void *data, uint32_t data_len, bool is_write)
+		    volatile void *data, uint32_t data_len)
 {
 	uint16_t prdt_len = 0;
 	uint32_t cnt;
@@ -151,16 +208,16 @@ static int utp_exec(uint32_t dw0, uint16_t rsp_len_dw,
 	if (data_len) {
 		uint32_t off = 0;
 
-		while (off < data_len && prdt_len < ARRAY_SIZE(s_ucd.prdt)) {
+		while (off < data_len && prdt_len < ARRAY_SIZE(s_ucd->prdt)) {
 			uint32_t chunk = data_len - off;
-			uint8_t *p = (uint8_t *)data + off;
+			volatile uint8_t *p = (volatile uint8_t *)data + off;
 
 			if (chunk > PRD_MAX_BYTES)
 				chunk = PRD_MAX_BYTES;
-			s_ucd.prdt[prdt_len].base_lo = lo32(p);
-			s_ucd.prdt[prdt_len].base_hi = hi32(p);
-			s_ucd.prdt[prdt_len].rsvd    = 0;
-			s_ucd.prdt[prdt_len].dbc     = chunk - 1u;
+			s_ucd->prdt[prdt_len].base_lo = lo32(p);
+			s_ucd->prdt[prdt_len].base_hi = hi32(p);
+			s_ucd->prdt[prdt_len].rsvd    = 0;
+			s_ucd->prdt[prdt_len].dbc     = chunk - 1u;
 			off += chunk;
 			prdt_len++;
 		}
@@ -171,34 +228,26 @@ static int utp_exec(uint32_t dw0, uint16_t rsp_len_dw,
 	}
 
 	/* Program the one transfer slot. */
-	s_utrd.dw0      = dw0;
-	s_utrd.dw1      = 0;
-	s_utrd.ocs      = OCS_INVALID;
-	s_utrd.dw3      = 0;
-	s_utrd.ucd_lo   = lo32(&s_ucd);
-	s_utrd.ucd_hi   = hi32(&s_ucd);
-	s_utrd.rsp_len  = (uint16_t)rsp_len_dw;
-	s_utrd.rsp_off  = (uint16_t)UTRD_RSP_OFF_DW;
-	s_utrd.prdt_len = prdt_len;
-	s_utrd.prdt_off = (uint16_t)UTRD_PRDT_OFF_DW;
+	s_utrd->dw0      = dw0;
+	s_utrd->dw1      = 0;
+	s_utrd->ocs      = OCS_INVALID;
+	s_utrd->dw3      = 0;
+	s_utrd->ucd_lo   = lo32(s_ucd);
+	s_utrd->ucd_hi   = hi32(s_ucd);
+	s_utrd->rsp_len  = (uint16_t)rsp_len_dw;
+	s_utrd->rsp_off  = (uint16_t)UTRD_RSP_OFF_DW;
+	s_utrd->prdt_len = prdt_len;
+	s_utrd->prdt_off = (uint16_t)UTRD_PRDT_OFF_DW;
 
-	/* Hand the descriptor + command descriptor (and, for a write, the source
-	 * data) to the controller: commit the CPU's writes to RAM first. A read
-	 * buffer is clean+invalidated so no dirty line later evicts over the
-	 * DMA'd data and no stale clean line shadows it. */
-	dcache_clean_inval(&s_utrd, sizeof(s_utrd));
-	dcache_clean_inval(&s_ucd, sizeof(s_ucd));
-	if (data_len) {
-		if (is_write)
-			dcache_clean(data, data_len);
-		else
-			dcache_clean_inval(data, data_len);
-	}
+	/* Commit the Non-Cacheable descriptor writes before the doorbell. */
 	dsb();
 
-	/* Clear stale interrupt status, then ring the doorbell for slot 0. */
+	/* Clear stale interrupt status, then ring the doorbell for slot 0 and
+	 * immediately read the doorbell back (instrumentation: proves whether the
+	 * controller accepted the slot at all). */
 	writel(0xffffffffu, UFS(UFS_IS));
 	writel(BIT(0), UFS(UFS_UTRLDBR));
+	s_last_dbr = readl(UFS(UFS_UTRLDBR));
 
 	for (cnt = TMO_DBELL_US / 50u; cnt; cnt--) {
 		uint32_t is = readl(UFS(UFS_IS));
@@ -222,17 +271,12 @@ static int utp_exec(uint32_t dw0, uint16_t rsp_len_dw,
 		return ERROR;
 	}
 
-	/* Completion: the controller has written OCS into the UTRD and the
-	 * response UPIU (+ any read data) into RAM -- drop stale cache so the CPU
-	 * reads what DMA wrote. */
+	/* Completion: order the reads of the Non-Cacheable writeback after the
+	 * doorbell-clear we just observed. */
 	dsb();
-	dcache_inval(&s_utrd, sizeof(s_utrd));
-	dcache_inval(&s_ucd, sizeof(s_ucd));
-	if (data_len && !is_write)
-		dcache_inval(data, data_len);
 
-	if ((s_utrd.ocs & OCS_MASK) != 0) {
-		LOG("ufs: bad OCS=%x\n", s_utrd.ocs & OCS_MASK);
+	if ((s_utrd->ocs & OCS_MASK) != 0) {
+		LOG("ufs: bad OCS=%x\n", s_utrd->ocs & OCS_MASK);
 		return ERROR;
 	}
 	return SUCCESS;
@@ -241,10 +285,10 @@ static int utp_exec(uint32_t dw0, uint16_t rsp_len_dw,
 /* Zero the request UPIU before each command so stale TSF bytes never leak. */
 static void upiu_begin(uint8_t type, uint8_t lun)
 {
-	memset(&s_ucd.req, 0, sizeof(s_ucd.req));
-	s_ucd.req.type = type;
-	s_ucd.req.lun  = lun;
-	s_ucd.req.tag  = 1;          /* single-slot driver: task tag always 1 */
+	memset((void *)&s_ucd->req, 0, sizeof(s_ucd->req));
+	s_ucd->req.type = type;
+	s_ucd->req.lun  = lun;
+	s_ucd->req.tag  = 1;          /* single-slot driver: task tag always 1 */
 }
 
 /* ----------------------------------------------------------- device init */
@@ -255,26 +299,29 @@ static int ufs_nop(void)
 
 	for (i = 0; i < NOP_RETRIES; i++) {
 		upiu_begin(UPIU_NOP_OUT, 0);
-		if (utp_exec(UTRD_DW0_CMD, RSP_LEN_SHORT_DW, NULL, 0, false)
-		    == SUCCESS && s_ucd.rsp.type == UPIU_NOP_IN)
+		(void)utp_exec(UTRD_DW0_CMD, RSP_LEN_SHORT_DW, NULL, 0);
+		LOG("ufs: nop[%u] dbr_rb=%08x ocs=%x rsp=%02x\n", i, s_last_dbr,
+		    s_utrd->ocs & OCS_MASK, s_ucd->rsp.type);
+		if ((s_utrd->ocs & OCS_MASK) == 0 &&
+		    s_ucd->rsp.type == UPIU_NOP_IN)
 			return SUCCESS;
 		mdelay(1);
 	}
-	LOG("ufs: NOP never answered (last rsp type=%02x)\n", s_ucd.rsp.type);
+	LOG("ufs: NOP never answered\n");
 	return ERROR;
 }
 
 static int ufs_query_flag(uint8_t func, uint8_t opcode, uint8_t idn)
 {
 	upiu_begin(UPIU_QUERY_REQ, 0);
-	s_ucd.req.function = func;
-	s_ucd.req.tsf[0]   = opcode;
-	s_ucd.req.tsf[1]   = idn;
-	if (utp_exec(UTRD_DW0_CMD, RSP_LEN_SHORT_DW, NULL, 0, false) != SUCCESS)
+	s_ucd->req.function = func;
+	s_ucd->req.tsf[0]   = opcode;
+	s_ucd->req.tsf[1]   = idn;
+	if (utp_exec(UTRD_DW0_CMD, RSP_LEN_SHORT_DW, NULL, 0) != SUCCESS)
 		return ERROR;
-	if (s_ucd.rsp.type != UPIU_QUERY_RESP) {
+	if (s_ucd->rsp.type != UPIU_QUERY_RESP) {
 		LOG("ufs: query op=%02x bad rsp type=%02x\n", opcode,
-		    s_ucd.rsp.type);
+		    s_ucd->rsp.type);
 		return ERROR;
 	}
 	return SUCCESS;
@@ -295,7 +342,7 @@ static int ufs_device_init(void)
 		if (ufs_query_flag(QUERY_FUNC_READ, QUERY_OP_READ_FLAG,
 				   FLAG_IDN_DEVICE_INIT) != SUCCESS)
 			return ERROR;
-		if (((uint8_t *)&s_ucd.rsp)[QUERY_RESP_FLAG_BYTE] == 0) {
+		if (((volatile uint8_t *)&s_ucd->rsp)[QUERY_RESP_FLAG_BYTE] == 0) {
 			LOG("ufs: fDeviceInit cleared (poll %u)\n", i);
 			return SUCCESS;
 		}
@@ -308,19 +355,19 @@ static int ufs_device_init(void)
 /* Read LU `lun`'s Unit Descriptor and record its block size + count. */
 static int ufs_read_unit_desc(uint8_t lun)
 {
-	const uint8_t *d = s_ucd.data;
+	const volatile uint8_t *d = s_ucd->data;
 	uint8_t blksz_log;
 
 	upiu_begin(UPIU_QUERY_REQ, 0);
-	s_ucd.req.function = QUERY_FUNC_READ;
-	s_ucd.req.tsf[0]   = QUERY_OP_READ_DESC;
-	s_ucd.req.tsf[1]   = DESC_IDN_UNIT;
-	s_ucd.req.tsf[2]   = lun;                 /* INDEX = LU number */
-	s_ucd.req.tsf[7]   = 0xff;                /* requested length (be16 low) */
-	if (utp_exec(UTRD_DW0_CMD, RSP_LEN_DESC_DW, NULL, 0, false) != SUCCESS)
+	s_ucd->req.function = QUERY_FUNC_READ;
+	s_ucd->req.tsf[0]   = QUERY_OP_READ_DESC;
+	s_ucd->req.tsf[1]   = DESC_IDN_UNIT;
+	s_ucd->req.tsf[2]   = lun;                 /* INDEX = LU number */
+	s_ucd->req.tsf[7]   = 0xff;                /* requested length (be16 low) */
+	if (utp_exec(UTRD_DW0_CMD, RSP_LEN_DESC_DW, NULL, 0) != SUCCESS)
 		return ERROR;
-	if (s_ucd.rsp.type != UPIU_QUERY_RESP) {
-		LOG("ufs: unit-desc bad rsp type=%02x\n", s_ucd.rsp.type);
+	if (s_ucd->rsp.type != UPIU_QUERY_RESP) {
+		LOG("ufs: unit-desc bad rsp type=%02x\n", s_ucd->rsp.type);
 		return ERROR;
 	}
 
@@ -339,58 +386,133 @@ static int ufs_read_unit_desc(uint8_t lun)
 static int scsi_tur(uint8_t lun)
 {
 	upiu_begin(UPIU_COMMAND, lun);
-	s_ucd.req.tsf[4] = SCSI_TEST_UNIT_READY;  /* CDB[0]; rest zero */
-	if (utp_exec(UTRD_DW0_CMD, RSP_LEN_SCSI_DW, NULL, 0, false) != SUCCESS)
+	s_ucd->req.tsf[4] = SCSI_TEST_UNIT_READY;  /* CDB[0]; rest zero */
+	if (utp_exec(UTRD_DW0_CMD, RSP_LEN_SCSI_DW, NULL, 0) != SUCCESS)
 		return ERROR;
-	if (s_ucd.rsp.type != UPIU_RESPONSE ||
-	    s_ucd.rsp.response != 0 || s_ucd.rsp.status != 0) {
+	if (s_ucd->rsp.type != UPIU_RESPONSE ||
+	    s_ucd->rsp.response != 0 || s_ucd->rsp.status != 0) {
 		LOG("ufs: TUR rsp type=%02x resp=%02x status=%02x\n",
-		    s_ucd.rsp.type, s_ucd.rsp.response, s_ucd.rsp.status);
+		    s_ucd->rsp.type, s_ucd->rsp.response, s_ucd->rsp.status);
 		return ERROR;
 	}
 	return SUCCESS;
 }
 
 static int scsi_rw10(uint8_t lun, uint32_t lba, uint32_t count,
-		     void *buf, bool is_write)
+		     uint8_t *buf, bool is_write)
 {
-	uint8_t *cdb = &s_ucd.req.tsf[4];
+	volatile uint8_t *cdb;
 	uint32_t bytes = count * s_info.block_size;
 
+	if (bytes > UFS_DATA_BYTES) {
+		LOG("ufs: rw bytes=%u exceeds bounce %u\n", bytes,
+		    (uint32_t)UFS_DATA_BYTES);
+		return ERROR;
+	}
+
+	/* Stage write data through the uncached bounce before the controller
+	 * reads it; read data is copied out of it afterwards. */
+	if (is_write)
+		memcpy((void *)s_data, buf, bytes);
+
 	upiu_begin(UPIU_COMMAND, lun);
-	s_ucd.req.flags = is_write ? UPIU_FLAG_WRITE : UPIU_FLAG_READ;
-	be32(&s_ucd.req.tsf[0], bytes);           /* expected transfer length */
+	cdb = &s_ucd->req.tsf[4];
+	s_ucd->req.flags = is_write ? UPIU_FLAG_WRITE : UPIU_FLAG_READ;
+	be32(&s_ucd->req.tsf[0], bytes);           /* expected transfer length */
 	cdb[0] = is_write ? SCSI_WRITE10 : SCSI_READ10;
-	cdb[1] = 0;                               /* FDL2 clears FUA */
+	cdb[1] = 0;                                /* FDL2 clears FUA */
 	be32(&cdb[2], lba);
 	be16(&cdb[7], (uint16_t)count);
 
 	if (utp_exec(is_write ? UTRD_DW0_WRITE : UTRD_DW0_READ,
-		     RSP_LEN_SCSI_DW, buf, bytes, is_write) != SUCCESS)
+		     RSP_LEN_SCSI_DW, s_data, bytes) != SUCCESS)
 		return ERROR;
-	if (s_ucd.rsp.type != UPIU_RESPONSE ||
-	    s_ucd.rsp.response != 0 || s_ucd.rsp.status != 0) {
+	if (s_ucd->rsp.type != UPIU_RESPONSE ||
+	    s_ucd->rsp.response != 0 || s_ucd->rsp.status != 0) {
 		LOG("ufs: %s lba=%u rsp type=%02x resp=%02x status=%02x\n",
-		    is_write ? "WRITE" : "READ", lba, s_ucd.rsp.type,
-		    s_ucd.rsp.response, s_ucd.rsp.status);
+		    is_write ? "WRITE" : "READ", lba, s_ucd->rsp.type,
+		    s_ucd->rsp.response, s_ucd->rsp.status);
 		return ERROR;
 	}
+
+	if (!is_write)
+		memcpy(buf, (void *)s_data, bytes);
 	return SUCCESS;
+}
+
+/* ---------------------------------------------------------- base sweep */
+
+/* Point UTRL at `base`, start the list, and issue a single NOP. Returns true
+ * if the controller performed ANY writeback (OCS left its seed, or a response
+ * UPIU appeared) -- i.e. this base is reachable by the completion DMA. A bad
+ * OCS still counts as reachable; the NOP retries after adoption settle it. */
+static bool probe_base(uint32_t base)
+{
+	volatile uint32_t *s0 = (volatile uint32_t *)(uintptr_t)base;
+	volatile uint32_t *s1 =
+		(volatile uint32_t *)(uintptr_t)(base + UFS_UCD_OFF);
+	uint32_t cnt;
+	bool reached;
+
+	/* SRAM-backed? Write a sentinel across the descriptor + UCD start and
+	 * read it back; an unbacked window reads back garbage -> skip. */
+	*s0 = 0xa5a5a5a5u;
+	*s1 = 0x5a5a5a5au;
+	dsb();
+	if (*s0 != 0xa5a5a5a5u || *s1 != 0x5a5a5a5au) {
+		LOG("ufs: probe base=%08x not backed (rb %08x %08x)\n",
+		    base, *s0, *s1);
+		return false;
+	}
+
+	bind_base(base);
+	memset((void *)s_utrd, 0, sizeof(*s_utrd));
+	memset((void *)s_ucd, 0, sizeof(*s_ucd));
+	dsb();
+
+	/* Retarget the transfer list at this base and wait until it is ready. */
+	writel(0, UFS(UFS_UTRLRSR));                /* stop */
+	writel(lo32(s_utrd), UFS(UFS_UTRLBA));
+	writel(hi32(s_utrd), UFS(UFS_UTRLBAU));
+	writel(BIT(0), UFS(UFS_UTRLRSR));           /* run */
+	for (cnt = TMO_LIST_MS; cnt; cnt--) {
+		if (readl(UFS(UFS_HCS)) & HCS_UTRLRDY)
+			break;
+		mdelay(1);
+	}
+	if (!cnt) {
+		LOG("ufs: probe base=%08x UTRLRDY stuck (hcs=%08x)\n",
+		    base, readl(UFS(UFS_HCS)));
+		return false;
+	}
+
+	upiu_begin(UPIU_NOP_OUT, 0);
+	(void)utp_exec(UTRD_DW0_CMD, RSP_LEN_SHORT_DW, NULL, 0);
+
+	reached = (s_utrd->ocs & OCS_MASK) != OCS_INVALID ||
+		  s_ucd->rsp.type != 0;
+	LOG("ufs: probe base=%08x dbr_rb=%08x ocs=%x rsp=%02x -> %s\n",
+	    base, s_last_dbr, s_utrd->ocs & OCS_MASK, s_ucd->rsp.type,
+	    reached ? "REACHED" : "silent");
+	return reached;
 }
 
 /* ---------------------------------------------------------------- init */
 
 int ufs_init(void)
 {
-	uint32_t cnt;
+	uint32_t cnt, i;
+	bool adopted = false;
 
 	s_ready = false;
 	memset(&s_info, 0, sizeof(s_info));
-	memset(&s_utrd, 0, sizeof(s_utrd));
-	memset(&s_utmrd, 0, sizeof(s_utmrd));
-	memset(&s_ucd, 0, sizeof(s_ucd));
 
-	LOG("ufs: init begin base=%p\n", (void *)(uintptr_t)UFS_BASE_ADDR);
+	s_utmrd = (volatile ufs_utmrd_t *)(uintptr_t)UFS_UTMRD_ADDR;
+	bind_base(s_cand[0]);
+
+	LOG("ufs: init begin base=%08x dma=%08x+%x\n",
+	    (uint32_t)UFS_BASE_ADDR, (uint32_t)UFS_DMA_BASE,
+	    (uint32_t)UFS_DMA_SIZE);
 
 	/* SoC M-PHY + clocks + regulators (per-SoC, like usb_phy_init). */
 	ufs_phy_init();
@@ -408,7 +530,7 @@ int ufs_init(void)
 		LOG("ufs: HCE never enabled\n");
 		return ERROR;
 	}
-	LOG("ufs: HCE up, cap=%08x ver=%08x\n",
+	LOG("ufs: HCE up cap=%08x ver=%08x\n",
 	    readl(UFS(UFS_CAP)), readl(UFS(UFS_VER)));
 
 	/* Wait for the UIC command interface to be ready before the DME sets. */
@@ -440,32 +562,46 @@ int ufs_init(void)
 		    readl(UFS(UFS_HCS)));
 		return ERROR;
 	}
-	LOG("ufs: link up (hcs=%08x)\n", readl(UFS(UFS_HCS)));
+	LOG("ufs: link up hcs=%08x is=%08x uecpa=%08x\n",
+	    readl(UFS(UFS_HCS)), readl(UFS(UFS_IS)), readl(UFS(UFS_UECPA)));
 
-	/* Program the one-slot transfer list and the (unused but required) task
-	 * management list, then start both and wait until they report ready. */
-	s_utmrd.ocs = OCS_INVALID;
-	writel(lo32(&s_utrd), UFS(UFS_UTRLBA));
-	writel(hi32(&s_utrd), UFS(UFS_UTRLBAU));
-	writel(lo32(&s_utmrd), UFS(UFS_UTMRLBA));
-	writel(hi32(&s_utmrd), UFS(UFS_UTMRLBAU));
-	dcache_clean_inval(&s_utrd, sizeof(s_utrd));
-	dcache_clean_inval(&s_utmrd, sizeof(s_utmrd));
+	/* Program the (unused but required) task-management list once, in the
+	 * window's top page, and start it. The transfer list is programmed per
+	 * candidate inside probe_base(). */
+	memset((void *)s_utmrd, 0, sizeof(*s_utmrd));
+	s_utmrd->ocs = OCS_INVALID;
 	dsb();
-	writel(BIT(0), UFS(UFS_UTRLRSR));
+	writel(lo32(s_utmrd), UFS(UFS_UTMRLBA));
+	writel(hi32(s_utmrd), UFS(UFS_UTMRLBAU));
 	writel(BIT(0), UFS(UFS_UTMRLRSR));
 	for (cnt = TMO_LIST_MS; cnt; cnt--) {
-		if ((readl(UFS(UFS_HCS)) & (HCS_UTRLRDY | HCS_UTMRLRDY)) ==
-		    (HCS_UTRLRDY | HCS_UTMRLRDY))
+		if (readl(UFS(UFS_HCS)) & HCS_UTMRLRDY)
 			break;
 		mdelay(1);
 	}
 	if (!cnt) {
-		LOG("ufs: lists not ready (hcs=%08x)\n", readl(UFS(UFS_HCS)));
+		LOG("ufs: UTMRL not ready (hcs=%08x)\n", readl(UFS(UFS_HCS)));
 		return ERROR;
 	}
 
-	/* Device init: NOP handshake, then fDeviceInit. */
+	/* Reachability sweep: adopt the first base the controller completes a
+	 * NOP into. */
+	for (i = 0; i < ARRAY_SIZE(s_cand); i++) {
+		if (probe_base(s_cand[i])) {
+			bind_base(s_cand[i]);
+			adopted = true;
+			LOG("ufs: adopted descriptor base=%08x\n", s_cand[i]);
+			break;
+		}
+	}
+	if (!adopted) {
+		LOG("ufs: no descriptor base completed -- controller never "
+		    "wrote back (dbr_rb last=%08x)\n", s_last_dbr);
+		return ERROR;
+	}
+
+	/* Device init: NOP handshake (now at the adopted base), then
+	 * fDeviceInit. */
 	if (ufs_nop() != SUCCESS)
 		return ERROR;
 	LOG("ufs: NOP ok\n");
@@ -505,7 +641,7 @@ int ufs_write(uint32_t lun, uint32_t lba, uint32_t count, const uint8_t *buf)
 {
 	if (!s_ready || count == 0)
 		return ERROR;
-	return scsi_rw10((uint8_t)lun, lba, count, (void *)buf, true);
+	return scsi_rw10((uint8_t)lun, lba, count, (uint8_t *)buf, true);
 }
 
 #else  /* !UFS_BASE_ADDR: this SoC has no UFS controller */

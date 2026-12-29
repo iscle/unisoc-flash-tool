@@ -34,7 +34,7 @@
 #define DA_LOAD_ADDRESS     0x65000800u
 #endif
 #ifndef DA_IRAM_END
-#define DA_IRAM_END         0x65010000u
+#define DA_IRAM_END         0x65012000u
 #endif
 #ifndef DA_STACK_SIZE
 #define DA_STACK_SIZE       0x1000u      /* 4 KiB (matches the hardware-proven sc9832e stack) */
@@ -244,5 +244,22 @@
 #define BIT_LDO_AVDD18_PD       BIT(2)        /* avdd18   (same register)    */
 #define ANA_LDO_AVDD12_PD_REG   (ADI_SLAVE_BASE + 0x194Cu)  /* 0x6422194C */
 #define BIT_LDO_AVDD12_PD       BIT(0)        /* avdd12   (M-PHY)            */
+
+/* ---- UFS uncached DMA window ------------------------------------------ *
+ * Hardware test #1 showed the link come up but the controller never write
+ * completion back into the descriptors in cached .bss (OCS stayed at its
+ * seed, response UPIU all-zero). To remove CPU D-cache as a variable, the
+ * UFS descriptor lists + a data bounce live in a dedicated window that mmu.c
+ * maps Normal Non-Cacheable instead of Normal write-back, so a controller
+ * writeback is always immediately CPU-visible with no cache maintenance (and,
+ * unlike Device memory, the CPU may still use ordinary byte/unaligned access
+ * patterns on it). The window begins at the iRAM ceiling (DA_IRAM_END, set one
+ * page above the image+stack end so the stack can never reach it) and runs
+ * 64 KiB -- above the DA image yet inside mmu.c's 2 MiB iRAM block
+ * (0x65000000..0x65200000), so it is covered by the stage-1 mapping. It sits
+ * just above the vendor SPL's descriptor spot (0x65011800) and holds all of
+ * the reachability-sweep candidate bases. */
+#define UFS_DMA_BASE            DA_IRAM_END               /* 0x65012000 */
+#define UFS_DMA_SIZE            0x00010000u               /* 64 KiB -> 0x65022000 */
 
 #endif /* __SOC_UMS9230_H__ */

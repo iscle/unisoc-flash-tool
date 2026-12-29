@@ -46,6 +46,13 @@ DEFS = -D__DA_PAYLOAD__ \
        -DDA_IRAM_END=$(DA_IRAM_END) \
        -DDA_STACK_SIZE=$(DA_STACK_SIZE)
 
+# A SoC whose soc.mk sets DA_IRAM_HARD_CEIL treats DA_IRAM_END as a hard
+# boundary (ums9230: it is the base of the Non-Cacheable UFS DMA window); the
+# linker script then asserts image+stack stay below it.
+ifeq ($(DA_IRAM_HARD_CEIL),1)
+DEFS += -DDA_IRAM_HARD_CEIL
+endif
+
 # -mstrict-align: boot.S leaves the MMU as the BootROM set it. With the MMU off
 # all data accesses are Device memory, where an unaligned load/store faults.
 CFLAGS = -march=armv8-a -mgeneral-regs-only -mstrict-align \
