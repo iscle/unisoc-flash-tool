@@ -58,15 +58,22 @@ static int claim(struct usb_dev *d)
 {
 	int rc, tries;
 
-	/* A freshly enumerated BootROM device races with udev/ModemManager and
-	 * returns LIBUSB_ERROR_OTHER on the first config/interface requests;
-	 * retrying settles it. Both SET_CONFIGURATION and SET_INTERFACE must
-	 * actually reach the device to arm the vendor bulk endpoints. */
-	for (tries = 0; tries < 20; tries++) {
-		rc = libusb_set_configuration(d->h, 1);
-		if (rc == 0 || rc == LIBUSB_ERROR_BUSY)
-			break;
-		usleep(100000);
+	int cfg = -1;
+
+	/* The BootROM enumerates already in configuration 1. Re-issuing
+	 * SET_CONFIGURATION / SET_INTERFACE to it is redundant and, on this unit,
+	 * the control request is not answered -- the kernel URB then blocks
+	 * uninterruptibly (process state D in usb_start_wait_urb). So only set the
+	 * configuration if the device is NOT already in it; enumeration has already
+	 * armed the vendor bulk endpoints. */
+	rc = libusb_get_configuration(d->h, &cfg);
+	if (rc != 0 || cfg != 1) {
+		for (tries = 0; tries < 20; tries++) {
+			rc = libusb_set_configuration(d->h, 1);
+			if (rc == 0 || rc == LIBUSB_ERROR_BUSY)
+				break;
+			usleep(100000);
+		}
 	}
 
 	if (libusb_kernel_driver_active(d->h, 0) == 1)
@@ -89,17 +96,17 @@ static int claim(struct usb_dev *d)
 		return -1;
 	}
 
-	for (tries = 0; tries < 20; tries++) {
-		rc = libusb_set_interface_alt_setting(d->h, d->iface, 0);
-		if (rc == 0)
-			break;
-		usleep(100000);
-	}
+	/* Arm the vendor bulk endpoints. The stock libusb_set_interface_alt_setting
+	 * uses the kernel's own (long, uninterruptible) control path which wedges on
+	 * this BootROM; issue SET_INTERFACE as a RAW control transfer with a bounded
+	 * timeout instead, best-effort. (bmRequestType 0x01 = standard, interface;
+	 * bRequest 11 = SET_INTERFACE; wValue 0 = alt 0; wIndex = interface.) */
+	(void)libusb_control_transfer(d->h, 0x01, 11, 0, d->iface, NULL, 0, 200);
 
-	/* Best-effort CDC SET_CONTROL_LINE_STATE (DTR). The SC9832E BootROM NAKs
-	 * it, but issuing it matches the verified bring-up sequence and is needed
-	 * on some units; ignore the result. */
-	libusb_control_transfer(d->h, 0x21, 34, 0x601, 0, NULL, 0, 500);
+	/* Best-effort CDC SET_CONTROL_LINE_STATE (DTR), short bounded timeout.
+	 * This BootROM answers neither request (stage-0 BSL works without them),
+	 * so keep the timeout small to not slow connect-retry polling. */
+	(void)libusb_control_transfer(d->h, 0x21, 34, 0x601, 0, NULL, 0, 200);
 	return 0;
 }
 

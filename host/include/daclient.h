@@ -41,6 +41,8 @@ int da_erase(da_ctx *c, uint8_t part, uint32_t lba, uint32_t count);
 
 int da_dump_log(da_ctx *c, uint8_t *buf, uint32_t max, uint32_t *out_len);
 int da_read_reg(da_ctx *c, uint32_t addr, uint32_t *val);
+/* Bulk read `len` bytes of absolute memory/ROM (auto-chunked to max_chunk). */
+int da_read_mem(da_ctx *c, uint32_t addr, uint32_t len, uint8_t *buf);
 int da_write_reg(da_ctx *c, uint32_t addr, uint32_t val);
 int da_reset(da_ctx *c, uint32_t mode);
 int da_init(da_ctx *c, uint32_t which);

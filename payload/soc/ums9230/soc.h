@@ -23,15 +23,15 @@
 #define SOC_NAME "ums9230"
 
 /* ---- iRAM layout (fallbacks; the Makefile -D from soc.mk wins) --------- *
- * UNCONFIRMED: unlike the other targets, the UMS9230 chipram/FDL tree was not
- * available, so the exact BootROM BSL download address is not pinned from
- * source. SharkL6 keeps its AON public SRAM in the 0x6500_0000 region; we use
- * 0x6500_0000 as a documented placeholder. This is THE value to confirm at
- * bench: pass the same address to both sides, e.g.
- *   make SOC=ums9230 DA_LOAD_ADDRESS=0x...   and   unisoc-dl --soc ums9230
- * (the host ums9230 profile must match DA_LOAD_ADDRESS). */
+ * CONFIRMED from the stock ums9230_6h10 firmware PAC (DOOGEE Note56X Pro): the
+ * download XML's FDL1 "Base" is 0x65000800 (FDL2 = 0x9EFFFE00 in DRAM). The low
+ * 0x800 of the SharkL6 AON public SRAM (0x6500_0000) is BootROM-reserved, so
+ * the stock signed FDL1 loads at 0x65000800 and the BootROM stages any
+ * downloaded image there; our header-less payload links/enters at this base.
+ * Override per unit if needed (keep both sides equal):
+ *   make SOC=ums9230 DA_LOAD_ADDRESS=0x...   and   unisoc-dl --soc ums9230 */
 #ifndef DA_LOAD_ADDRESS
-#define DA_LOAD_ADDRESS     0x65000000u
+#define DA_LOAD_ADDRESS     0x65000800u
 #endif
 #ifndef DA_IRAM_END
 #define DA_IRAM_END         0x65010000u

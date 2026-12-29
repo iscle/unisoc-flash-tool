@@ -6,9 +6,10 @@
  * The controller presents the vendor interface (VID 0x1782 / PID 0x4D00) so
  * the host tool binds the same way it binds the stock loader.
  *
- * The BootROM powers the USB PHY/clock to download us, but the speed it leaves
- * the PHY in is not guaranteed; usb_init() calls usb_phy_init() (per-SoC) to
- * force a high-speed-ready UTMI PHY so the MUSB HS chirp succeeds.
+ * The BootROM powers the USB PHY/clock to download us, but the speed/state it
+ * leaves the PHY in is not guaranteed; usb_init() calls usb_phy_init() (per-SoC)
+ * to force a high-speed-ready UTMI PHY and then drives a host-visible
+ * re-enumeration so the host binds the DA with its own descriptors.
  */
 #include "usb.h"
 #include "usb_regs.h"
@@ -186,6 +187,13 @@ void usb_poll(void)
 	/* INTRUSB is read-to-clear. */
 	iu = MUSB_B(MUSB_INTRUSB);
 	if (iu & INTRUSB_RESET) {
+		/* A USB bus reset reverts the device to address 0 (USB 2.0 §9.1.1);
+		 * the host then re-assigns one via SET_ADDRESS. Clear FADDR in software
+		 * so the forced re-enumeration (usb_init drops+re-asserts SOFTCONN)
+		 * works even if this MUSB core does not auto-clear it on reset --
+		 * otherwise the controller would keep the BootROM-assigned address,
+		 * ignore address-0 traffic, and enumeration would hang. */
+		MUSB_B(MUSB_FADDR) = 0;
 		s_fs = (MUSB_B(MUSB_POWER) & POWER_HSMODE) ? 0 : 1;
 		s_configured = 0;
 		s_rx_armed = 0;
@@ -205,9 +213,23 @@ int usb_init(void)
 	usb_phy_init();                      /* force HS-ready UTMI PHY (per-SoC) */
 	mdelay(5);                           /* PHY settle, as BSP usb_startup() */
 
+	/*
+	 * Force a host-visible re-enumeration.
+	 *
+	 * The BootROM downloaded this payload with the device ALREADY enumerated
+	 * and connected (its BSL descriptors live, D+ pullup asserted). Merely
+	 * asserting SOFTCONN again is a no-op the host never sees, so it would keep
+	 * the BootROM's endpoints and our vendor bulk EP5/EP6 (and thus HELLO)
+	 * would never be reached. Explicitly drop the pullup (clear SOFTCONN) and
+	 * hold it longer than the host's disconnect debounce, THEN assert it: the
+	 * host sees an unplug followed by a fresh attach and enumerates the DA with
+	 * its own descriptors.
+	 */
+	MUSB_B(MUSB_POWER) = POWER_HSENAB;   /* SOFTCONN cleared: signal disconnect */
+	mdelay(150);                         /* > host unplug debounce */
 	MUSB_B(MUSB_POWER) = POWER_INIT;     /* HS enable + soft-connect pullup */
 	MUSB_B(MUSB_INTRUSBE) = 0xff;        /* enable all USB interrupts (polled) */
-	LOG("usb: controller up, soft-connect asserted\n");
+	LOG("usb: controller up, re-enumerated (disconnect+soft-connect)\n");
 	return SUCCESS;
 }
 

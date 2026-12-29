@@ -263,6 +263,32 @@ static void do_read_reg(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	send_resp(seq, DA_OP_READ_REG, DA_FLAG_RESP | DA_FLAG_LAST, &resp, sizeof(resp));
 }
 
+/* Bulk memory/ROM read. Reads len (<= DA_MAX_CHUNK) bytes from an absolute
+ * address straight into the outbound frame, using fault-tolerant 32-bit reads
+ * (readl_safe) so it is safe over ROM, registers and unmapped holes alike --
+ * the natural way to dump the BootROM (0x20300000) or any MMIO window. */
+static void do_read_mem(uint16_t seq, const uint8_t *payload, uint32_t plen)
+{
+	da_rmem_t rm;
+	uint32_t i, len;
+	uint8_t *dst = txbuf + DA_HDR_SIZE;
+
+	if (plen < sizeof(rm)) { send_nak(seq, DA_OP_READ_MEM, DA_NAK_BAD_LENGTH); return; }
+	rm = *(const da_rmem_t *)payload;
+	len = rm.len;
+	if (len == 0 || len > DA_MAX_CHUNK) { send_nak(seq, DA_OP_READ_MEM, DA_NAK_BAD_ARG); return; }
+
+	for (i = 0; i + 4 <= len; i += 4) {
+		uint32_t w = readl_safe(rm.addr + i);
+		memcpy(dst + i, &w, 4);     /* LE target: byte order preserved */
+	}
+	if (i < len) {                      /* unaligned tail (<4 bytes) */
+		uint32_t w = readl_safe(rm.addr + i);
+		memcpy(dst + i, &w, len - i);
+	}
+	send_resp(seq, DA_OP_READ_MEM, DA_FLAG_RESP | DA_FLAG_LAST, NULL, len);
+}
+
 static void do_write_reg(uint16_t seq, const uint8_t *payload, uint32_t plen)
 {
 	const da_wreg_t *w = (const da_wreg_t *)payload;
@@ -356,6 +382,7 @@ static void handle_frame(int n)
 	case DA_OP_PING:      send_ack(seq, DA_OP_PING); break;
 	case DA_OP_RESYNC:    usb_rx_reset(); send_ack(seq, DA_OP_RESYNC); break;
 	case DA_OP_READ_REG:  do_read_reg(seq, payload, length); break;
+	case DA_OP_READ_MEM:  do_read_mem(seq, payload, length); break;
 	case DA_OP_WRITE_REG: do_write_reg(seq, payload, length); break;
 	case DA_OP_RESET:     do_reset(seq, payload, length); break;
 	case DA_OP_INIT:      do_init(seq, payload, length); break;
