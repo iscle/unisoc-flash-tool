@@ -67,6 +67,8 @@
 /* ---- UIC / DME -------------------------------------------------------- */
 #define UIC_DME_GET          0x01u
 #define UIC_DME_SET          0x02u
+#define UIC_DME_PEER_GET     0x03u
+#define UIC_DME_PEER_SET     0x04u
 #define UIC_DME_LINKSTARTUP  0x16u
 
 /* MIPI attributes written before the first link startup -- and ONLY these
@@ -76,14 +78,15 @@
 
 /* UniPro PA attributes for the HS power-mode change (bring-up doc section 6). */
 #define PA_ACTIVETXDATALANES        0x1560u   /* active TX lanes             */
-#define PA_TX_HS_CAP                0x1561u   /* TX HS capability (DME_GET)  */
+#define PA_CONNECTEDTXDATALANES     0x1561u   /* connected TX lanes (DME_GET)*/
 #define PA_TXGEAR                   0x1568u   /* target TX gear              */
 #define PA_TXTERMINATION            0x1569u   /* 1 = terminated (HS)         */
 #define PA_HSSERIES                 0x156au   /* HS rate series (2 = rate B) */
 #define PA_PWRMODE                  0x1571u   /* write triggers the change   */
 #define PA_ACTIVERXDATALANES        0x1580u   /* active RX lanes             */
-#define PA_MAX_RX_HS_GEAR           0x1581u   /* RX HS capability (DME_GET)  */
+#define PA_CONNECTEDRXDATALANES     0x1581u   /* connected RX lanes (DME_GET)*/
 #define PA_RXGEAR                   0x1583u   /* target RX gear              */
+#define PA_MAXRXHSGEAR              0x1587u   /* max RX HS gear capability   */
 #define PA_RXTERMINATION            0x1584u   /* 1 = terminated (HS)         */
 #define PA_PWRMODEUSERDATA0         0x15b0u   /* power-mode-change timing[0] */
 #define PA_PWRMODEUSERDATA1         0x15b1u

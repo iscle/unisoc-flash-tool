@@ -122,8 +122,13 @@ SoC (no UFS controller on sc9832e/ums512 — no `UFS_BASE_ADDR`).
   byte-for-byte (SHA-256 over the static `logo` and `reserve1` partitions, 16 MiB
   total) and are deterministic; WRITE(10) was proven by flashing a modified block
   to `reserve1`, reading the change back, then restoring the original byte-for-byte.
-  Descriptors live in an uncached (Normal Non-Cacheable) iRAM window. The HS-gear
-  switch (HS-G2+) is still deferred -- the link runs at the default low-speed gear.
+  Descriptors live in an uncached (Normal Non-Cacheable) iRAM window; the bulk
+  SCSI data bounce is a write-back-cached slice carved inside that window (with
+  explicit cache maintenance) for a fast CPU copy. The link is raised to HS-G3
+  (2 lanes, rate B) after device init -- capability-gated and best-effort, with a
+  full re-init back to the proven low-speed gear if the switch is left uncertain.
+  Read + write are hardware-verified at HS-G3 with the cached bounce; large dumps
+  run at ~11 MB/s (SHA-256 byte-identical to the stock backup).
 
 What is behind the ✅ cells:
 

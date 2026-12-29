@@ -60,7 +60,7 @@ static uint8_t *const txbuf = iobuf;
  *
  * ums9230 also defines DA_DMABUF_ADDR, but for a different reason and it is
  * UNUSED there: the UFS READ/WRITE path below bounces straight through iobuf
- * (the UFS driver's own uncached s_data slot handles DMA coherency), so dmabuf
+ * (the UFS driver's own s_data bounce handles DMA coherency), so dmabuf
  * is only ever touched by the eMMC path -- which this UFS-only unit never takes.
  * Parking it at a fixed high address simply keeps it out of low .bss, freeing
  * that USB-DMA-reachable region for a larger iobuf. No USB- or UFS-DMA buffer
@@ -222,6 +222,17 @@ static void do_init(uint16_t seq, const uint8_t *payload, uint32_t plen)
 		send_ack(seq, DA_OP_INIT);
 		break;
 	case DA_INIT_EMMC:
+#if defined(EMMC_SDMA_UNVERIFIED) && EMMC_SDMA_UNVERIFIED
+		/* On this SoC dmabuf (the eMMC SDMA staging buffer) is parked in the
+		 * high iRAM window to free low .bss for the UFS layout, but the eMMC
+		 * SDMA master's reach there is unproven (USB DMA is known to fail at
+		 * that window). Refuse rather than risk silent read/write corruption
+		 * on an untested eMMC board; lift this once eMMC is hardware-tested. */
+		LOG("proto: eMMC unsupported on this SoC "
+		    "(dmabuf SDMA reachability untested)\n");
+		send_nak(seq, DA_OP_INIT, DA_NAK_BAD_ARG);
+		return;
+#else
 		LOG("proto: INIT emmc begin\n");
 		rc = emmc_init();
 		LOG("proto: INIT emmc rc=%d\n", rc);
@@ -230,6 +241,7 @@ static void do_init(uint16_t seq, const uint8_t *payload, uint32_t plen)
 		s_block_size = emmc_get_info()->block_size;
 		send_ack(seq, DA_OP_INIT);
 		break;
+#endif
 	case DA_INIT_UFS:
 		LOG("proto: INIT ufs begin\n");
 		rc = ufs_init();
@@ -265,14 +277,14 @@ static void do_read(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	io = *(const da_io_t *)payload;
 	stage = stage_blocks();
 	if (io.count == 0 || stage == 0 ||
-	    io.count * s_block_size > DA_MAX_CHUNK) {
+	    io.count > DA_MAX_CHUNK / s_block_size) {   /* no 32-bit overflow */
 		send_nak(seq, DA_OP_READ, DA_NAK_BAD_ARG); return;
 	}
 	bytes = io.count * s_block_size;
 	dst = txbuf + DA_HDR_SIZE;
 
 	/* Fill the USB payload in staging-size pieces. UFS reads straight into the
-	 * outbound buffer (the UFS driver bounces through its own uncached s_data,
+	 * outbound buffer (the UFS driver bounces through its own s_data buffer,
 	 * so iobuf never needs to be DMA-reachable by the storage master). eMMC must
 	 * stage through dmabuf's low SDMA window, then copy up. */
 	for (done = 0; done < io.count; ) {
@@ -306,7 +318,7 @@ static void do_write(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	io = *(const da_io_t *)payload;
 	stage = stage_blocks();
 	if (io.count == 0 || stage == 0 ||
-	    io.count * s_block_size > DA_MAX_CHUNK) {
+	    io.count > DA_MAX_CHUNK / s_block_size) {   /* no 32-bit overflow */
 		send_nak(seq, DA_OP_WRITE, DA_NAK_BAD_ARG); return;
 	}
 	bytes = io.count * s_block_size;
@@ -316,7 +328,7 @@ static void do_write(uint16_t seq, const uint8_t *payload, uint32_t plen)
 	src = payload + sizeof(da_io_t);   /* stays valid: ack is built only after */
 
 	/* UFS writes straight from the inbound buffer (its driver bounces through
-	 * the uncached s_data); eMMC stages through dmabuf's low SDMA window. */
+	 * its s_data bounce); eMMC stages through dmabuf's low SDMA window. */
 	for (done = 0; done < io.count; ) {
 		uint32_t n = io.count - done;
 		const uint8_t *from;

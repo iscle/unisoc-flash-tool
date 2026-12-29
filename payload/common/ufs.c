@@ -142,6 +142,9 @@ _Static_assert(DA_DMABUF_ADDR + DA_EMMC_STAGE <= UFS_DMA_BASE + 0x10000u,
 
 static ufs_info_t s_info;
 static bool       s_ready;
+/* Sticky: set once an HS switch is left uncertain, so this and every later
+ * init re-establish and keep the proven PWM-G1 link instead of retrying HS. */
+static bool       s_hs_disabled;
 
 /* Live pointers. s_utrd/s_ucd/s_sense follow the adopted (or currently-probed)
  * base and the UTMRD is fixed -- all in the uncached window, so no cache
@@ -257,6 +260,19 @@ static int dme_get(uint32_t attr, uint32_t *val)
 	int rc = uic_cmd(UIC_DME_GET, attr << 16, 0, 0);
 	if (rc != SUCCESS) {
 		LOG("ufs: DME_GET attr=%04x rc=%d\n", attr, rc);
+		return ERROR;
+	}
+	*val = readl(UFS(UFS_UCMDARG3));
+	return SUCCESS;
+}
+
+/* DME_PEER_GET: read an attribute from the *device* side of the link (used to
+ * learn the peer's max HS gear before a power-mode change). Same ARG3 result. */
+static int dme_peer_get(uint32_t attr, uint32_t *val)
+{
+	int rc = uic_cmd(UIC_DME_PEER_GET, attr << 16, 0, 0);
+	if (rc != SUCCESS) {
+		LOG("ufs: DME_PEER_GET attr=%04x rc=%d\n", attr, rc);
 		return ERROR;
 	}
 	*val = readl(UFS(UFS_UCMDARG3));
@@ -671,33 +687,66 @@ static bool probe_base(uint32_t base)
 
 /* --------------------------------------------------------- HS gear switch */
 
+/* Result of ufs_switch_hs(). */
+enum { HS_BROKEN = -1, HS_SWITCHED = 0, HS_SKIPPED = 1 };
+
 /* Raise the UniPro link from the default low-speed (PWM-G1) mode established by
- * DME_LINKSTARTUP to HS-G3, 2 lanes, rate B (the device's known-good operating
- * mode). Entirely best-effort: on ANY failure it logs and returns, leaving the
- * proven low-speed link untouched so init and I/O still work. Call after
- * fDeviceInit and before the first descriptor read. */
-static void ufs_switch_hs(void)
+ * DME_LINKSTARTUP toward HS-G3, 2 lanes, rate B. Capability-gated: reads the
+ * LOCAL and PEER max RX HS gear (PA_MAXRXHSGEAR via DME_GET + DME_PEER_GET) and
+ * the connected lane counts, then targets min(G3, local, peer) gear over
+ * min(2, connected) lanes -- so a device below G3, or with one lane, is never
+ * forced into an impossible mode. Returns:
+ *   HS_SKIPPED  -- declined BEFORE triggering the change; link untouched, safe.
+ *   HS_SWITCHED -- the power-mode change completed; link now at HS.
+ *   HS_BROKEN   -- the change was triggered but did not complete cleanly; the
+ *                  link state is uncertain and the caller MUST re-init to
+ *                  recover a known-good low-speed link.
+ * Call after fDeviceInit and before the first descriptor read. */
+static int ufs_switch_hs(void)
 {
-	uint32_t rxcap = 0, txcap = 0, is = 0, hcs = 0, cnt;
-	uint32_t txg = 0, rxg = 0, txl = 0, rxl = 0, pm = 0;
+	uint32_t lgear = 0, pgear = 0, ctxl = 0, crxl = 0, is = 0, hcs = 0, cnt;
+	uint32_t txg = 0, rxg = 0, txl = 0, rxl = 0, pm = 0, gear, lanes;
 
-	/* Only attempt if the link reports an HS capability in both directions. */
-	if (dme_get(PA_MAX_RX_HS_GEAR, &rxcap) != SUCCESS ||
-	    dme_get(PA_TX_HS_CAP, &txcap) != SUCCESS) {
-		LOG("ufs: HS cap read failed, staying at PWM-G1\n");
-		return;
+	/* Max HS gear the local PHY supports -- required. */
+	if (dme_get(PA_MAXRXHSGEAR, &lgear) != SUCCESS) {
+		LOG("ufs: HS local gear-cap read failed, staying at PWM-G1\n");
+		return HS_SKIPPED;
 	}
-	LOG("ufs: HS caps rx=%x tx=%x\n", rxcap, txcap);
-	if (rxcap == 0 || txcap == 0) {
-		LOG("ufs: no HS capability, staying at PWM-G1\n");
-		return;
+	/* Peer (device) max HS gear -- best-effort: if DME_PEER_GET is unsupported
+	 * or times out, fall back to the local cap rather than forgoing HS. */
+	if (dme_peer_get(PA_MAXRXHSGEAR, &pgear) != SUCCESS) {
+		LOG("ufs: HS peer gear-cap read failed, using local cap only\n");
+		pgear = lgear;
 	}
+	if (lgear == 0 || pgear == 0) {
+		LOG("ufs: no HS capability (local=%u peer=%u), staying at PWM-G1\n",
+		    lgear, pgear);
+		return HS_SKIPPED;
+	}
+	gear = UFS_HS_GEAR;
+	if (gear > lgear)
+		gear = lgear;
+	if (gear > pgear)
+		gear = pgear;
 
-	/* Target mode: HS-G3, 2 lanes, rate B, terminated, FAST in both dirs. */
-	dme_set(PA_TXGEAR, UFS_HS_GEAR);
-	dme_set(PA_RXGEAR, UFS_HS_GEAR);
-	dme_set(PA_ACTIVETXDATALANES, UFS_HS_LANES);
-	dme_set(PA_ACTIVERXDATALANES, UFS_HS_LANES);
+	/* Connected lane counts bound how many lanes we may activate. */
+	(void)dme_get(PA_CONNECTEDTXDATALANES, &ctxl);
+	(void)dme_get(PA_CONNECTEDRXDATALANES, &crxl);
+	lanes = UFS_HS_LANES;
+	if (ctxl && lanes > ctxl)
+		lanes = ctxl;
+	if (crxl && lanes > crxl)
+		lanes = crxl;
+	if (lanes == 0)
+		lanes = 1;
+	LOG("ufs: HS caps gear local=%u peer=%u lanes tx=%u rx=%u -> target g%u x%u\n",
+	    lgear, pgear, ctxl, crxl, gear, lanes);
+
+	/* Target mode: HS-G<gear>, <lanes> lanes, rate B, terminated, FAST both. */
+	dme_set(PA_TXGEAR, gear);
+	dme_set(PA_RXGEAR, gear);
+	dme_set(PA_ACTIVETXDATALANES, lanes);
+	dme_set(PA_ACTIVERXDATALANES, lanes);
 	dme_set(PA_HSSERIES, HS_SERIES_B);
 	dme_set(PA_TXTERMINATION, 1);
 	dme_set(PA_RXTERMINATION, 1);
@@ -714,11 +763,12 @@ static void ufs_switch_hs(void)
 	dme_set(DME_LOCAL_AFC0_REQ_TO, PWR_DL_AFC0_REQ_TO);
 
 	/* Writing PA_PWRMode triggers the change; its completion is signalled by
-	 * IS.UPMS (not the UIC-command-complete bit), so clear UPMS first. */
+	 * IS.UPMS (not the UIC-command-complete bit), so clear UPMS first. Any
+	 * failure from here on may have left the link mid-change -> HS_BROKEN. */
 	writel(IS_UPMS, UFS(UFS_IS));
 	if (dme_set(PA_PWRMODE, PWRMODE_FAST_FAST) != SUCCESS) {
-		LOG("ufs: PA_PWRMode set failed, staying at PWM-G1\n");
-		return;
+		LOG("ufs: PA_PWRMode set failed -- link uncertain, re-init\n");
+		return HS_BROKEN;
 	}
 
 	for (cnt = TMO_PWRMODE_MS; cnt; cnt--) {
@@ -729,15 +779,15 @@ static void ufs_switch_hs(void)
 	}
 	hcs = readl(UFS(UFS_HCS));
 	if (!(is & IS_UPMS)) {
-		LOG("ufs: HS switch no UPMS (hcs=%08x is=%08x), staying at PWM-G1\n",
-		    hcs, is);
-		return;
+		LOG("ufs: HS switch no UPMS (hcs=%08x is=%08x) -- link uncertain, "
+		    "re-init\n", hcs, is);
+		return HS_BROKEN;
 	}
 	writel(IS_UPMS, UFS(UFS_IS));                    /* W1C ack */
 	if (HCS_UPMCRS(hcs) != UPMCRS_PWR_LOCAL) {
-		LOG("ufs: HS switch failed UPMCRS=%u (hcs=%08x is=%08x), staying "
-		    "at PWM-G1\n", HCS_UPMCRS(hcs), hcs, is);
-		return;
+		LOG("ufs: HS switch UPMCRS=%u (hcs=%08x is=%08x) -- link uncertain, "
+		    "re-init\n", HCS_UPMCRS(hcs), hcs, is);
+		return HS_BROKEN;
 	}
 
 	/* Report the granted mode read back from the link. */
@@ -748,33 +798,19 @@ static void ufs_switch_hs(void)
 	dme_get(PA_PWRMODE, &pm);
 	LOG("ufs: gear now tx=g%u rx=g%u lanes=%u/%u rate=B pwrmode=%02x\n",
 	    txg, rxg, txl, rxl, pm);
+	return HS_SWITCHED;
 }
 
 /* ---------------------------------------------------------------- init */
 
-int ufs_init(void)
+/* One controller bring-up pass: HCE reset -> UIC ready -> link startup ->
+ * task-mgmt list -> descriptor-base sweep -> NOP -> fDeviceInit. Leaves the
+ * link at the default (PWM-G1) gear. Returns SUCCESS/ERROR; safe to re-run
+ * (the HCE reset fully re-resets the controller). */
+static int ufs_bringup(void)
 {
 	uint32_t cnt, i;
 	bool adopted = false;
-
-	s_ready = false;
-	memset(&s_info, 0, sizeof(s_info));
-
-	s_utmrd = (volatile ufs_utmrd_t *)(uintptr_t)UFS_UTMRD_ADDR;
-#if UFS_DATA_CACHED
-	/* Fixed CACHED bulk-data bounce (maintenance in scsi_rw10); not bound to a
-	 * candidate base. In the uncached-arena fallback bind_base() sets it. */
-	s_data = (volatile uint8_t *)(uintptr_t)DA_UFS_DATA_ADDR;
-#endif
-	bind_base(s_cand[0]);
-
-	LOG("ufs: init begin base=%08x dma=%08x+%x data=%08x%s\n",
-	    (uint32_t)UFS_BASE_ADDR, (uint32_t)UFS_DMA_BASE,
-	    (uint32_t)UFS_DMA_SIZE, (uint32_t)(uintptr_t)s_data,
-	    UFS_DATA_CACHED ? " (cached)" : " (uncached)");
-
-	/* SoC M-PHY + clocks + regulators (per-SoC, like usb_phy_init). */
-	ufs_phy_init();
 
 	/* Controller reset: HCE 0 -> 1, wait until it reads back enabled. */
 	writel(0, UFS(UFS_HCE));
@@ -866,11 +902,51 @@ int ufs_init(void)
 	LOG("ufs: NOP ok\n");
 	if (ufs_device_init() != SUCCESS)
 		return ERROR;
+	return SUCCESS;
+}
 
-	/* Raise the link to HS now that the device is up. Best-effort: on any
-	 * failure it logs and leaves the proven low-speed link in place, so the
-	 * descriptor read and all I/O below still run. */
-	ufs_switch_hs();
+int ufs_init(void)
+{
+	int attempt;
+
+	s_ready = false;
+	memset(&s_info, 0, sizeof(s_info));
+
+	s_utmrd = (volatile ufs_utmrd_t *)(uintptr_t)UFS_UTMRD_ADDR;
+#if UFS_DATA_CACHED
+	/* Fixed CACHED bulk-data bounce (maintenance in scsi_rw10); not bound to a
+	 * candidate base. In the uncached-arena fallback bind_base() sets it. */
+	s_data = (volatile uint8_t *)(uintptr_t)DA_UFS_DATA_ADDR;
+#endif
+	bind_base(s_cand[0]);
+
+	LOG("ufs: init begin base=%08x dma=%08x+%x data=%08x%s\n",
+	    (uint32_t)UFS_BASE_ADDR, (uint32_t)UFS_DMA_BASE,
+	    (uint32_t)UFS_DMA_SIZE, (uint32_t)(uintptr_t)s_data,
+	    UFS_DATA_CACHED ? " (cached)" : " (uncached)");
+
+	/* SoC M-PHY + clocks + regulators (per-SoC, like usb_phy_init). Done once;
+	 * a re-init below only re-resets the controller (HCE), which re-establishes
+	 * the link at the default gear -- the M-PHY config persists. */
+	ufs_phy_init();
+
+	/* Bring the controller up, then raise the link to HS. On a clean switch or
+	 * a safe pre-trigger decline the link is good; on HS_BROKEN the link is
+	 * uncertain, so disable HS and re-run the whole bring-up once to recover
+	 * the proven PWM-G1 link. */
+	for (attempt = 0; attempt < 2; attempt++) {
+		int hs;
+
+		if (ufs_bringup() != SUCCESS)
+			return ERROR;
+		if (s_hs_disabled)
+			break;
+		hs = ufs_switch_hs();
+		if (hs != HS_BROKEN)
+			break;
+		s_hs_disabled = true;
+		LOG("ufs: HS switch left link uncertain -- re-init at PWM-G1\n");
+	}
 
 	/* Identify LU0 and confirm it is ready. */
 	if (ufs_read_unit_desc(0) != SUCCESS)

@@ -322,6 +322,14 @@
 #define DA_UFS_DATA_ADDR        0x65013000u               /* cached, 8 KiB, in-window proven-reachable -> 0x65015000 */
 #define DA_DMABUF_ADDR          0x65019000u               /* cached eMMC staging (parked, unused on UFS) */
 
+/* dmabuf (eMMC SDMA staging) is parked in the HIGH iRAM window above to free
+ * low .bss for the UFS layout, but the eMMC SDMA master's reach there is
+ * unproven on this SoC (USB DMA is a known failure at that window, and the
+ * reference unit is UFS so eMMC was never hardware-tested). proto.c refuses
+ * eMMC init while this is set, to avoid silent read/write corruption; clear it
+ * once eMMC on ums9230 is verified (and give dmabuf a proven-reachable home). */
+#define EMMC_SDMA_UNVERIFIED    1
+
 /* Per-frame chunk + buffer sizing (override the config.h defaults; soc.h is
  * included before config.h applies its #ifndef fallbacks). iobuf lives in low
  * .bss (USB-DMA-reachable), so the chunk is capped by what fits below the
