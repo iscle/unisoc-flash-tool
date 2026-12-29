@@ -50,6 +50,14 @@
 /* ---- Controller bases (consumed by the shared drivers) ---------------- */
 #define USB_BASE_ADDR       0x64900000u  /* SPRD_USB_BASE (Mentor MUSB regs) */
 #define EMMC_BASE_ADDR      0x201D0000u  /* SPRD_AP_EMMC_BASE (SDHCI r8p0/v40) */
+#define UFS_BASE_ADDR       0x20200000u  /* SPRD_AP_UFS_BASE (UFSHCI)          */
+
+/* Storage-type strap: BootROM/vendor select at AON_APB (0x6400002C), low 2
+ * bits. ==3 -> eMMC (SDHCI @ EMMC_BASE_ADDR); otherwise UFS (UFSHCI @
+ * UFS_BASE_ADDR). The DOOGEE Note56X Pro reference unit reads != 3 (UFS 3.1,
+ * SK hynix). See [[ums9230-note56x-storage-is-ufs]]. */
+#define BOOT_STORAGE_STRAP_REG  0x6400002Cu
+#define BOOT_STORAGE_STRAP_EMMC 0x3u      /* (reg & 3) == 3 -> eMMC, else UFS */
 
 /* ---- UART1 console (SC8800X serial IP; shared uart.c uses these) ------- */
 #define UART_BASE_ADDR      0x200B0000u  /* SPRD_AP_UART1_BASE               */
@@ -166,5 +174,75 @@
 #define REG_AON_APB_CGM_REG1    (AON_APB_BASE + 0x0138u)    /* 0x64000138 */
 #define BIT_CGM_OTG_REF_EN      BIT(12)
 #define BIT_CGM_DPHY_REF_EN     BIT(10)
+
+/* ---- UFS controller glue + M-PHY (qogirl6) ---------------------------- *
+ * Register facts for the UFSHCI controller's SoC glue: the AP-APB/AP-AHB/AON
+ * clock + reset + isolation controls and the M-PHY analog block. The bring-up
+ * SEQUENCE that consumes these lives in plat.c ufs_phy_init(); it is the stock
+ * qogirl6 UFS SPL's PHY/controller bring-up (file offset ~0x0BAC), replayed
+ * verbatim. DT register names are given in the comments. The UFSHCI register
+ * block itself is UFS_BASE_ADDR (declared above); these are everything AROUND
+ * it. All addresses confirmed against the on-device SPL; UNVERIFIED on hardware.
+ *
+ * AP-APB UFS enable + PHY/controller reset. 0x20000000 / 0x20000004 are the
+ * shared AP-APB enable/reset registers (see the eMMC bits above); the UFS
+ * controls are distinct bits of the same words, plus a dedicated enable at
+ * +0x0C. DT: 0x2000000C ap_apb_ufs_en. */
+#define REG_AP_APB_UFS_EN       (AP_APB_BASE + 0x000Cu)     /* 0x2000000C */
+#define BIT_AP_APB_UFS_EN       BIT(0)
+#define REG_AP_APB_UFS_PHY      (AP_APB_BASE + 0x0000u)     /* 0x20000000 */
+#define BIT_UFS_PHY_RESET       BIT(4)       /* pulse: PHY reset            */
+#define REG_AP_APB_UFS_RST      (AP_APB_BASE + 0x0004u)     /* 0x20000004 */
+#define BIT_UFS_CTRL_RESET      BIT(24)      /* pulse: UFS controller reset */
+
+/* AP-AHB UFS clock / refclk / low-power + isolation (block base 0x20400000).
+ * DT: 0x20403124 ap_ahb_ufs_clk; 0x2040311C ufs_cb(bits1:0)/ufs_refclk_on(b0);
+ * 0x20403104 ufs_lp(0x37<<24)/force_isolation(b27). */
+#define UFS_AP_AHB_BASE         0x20400000u
+#define REG_AP_AHB_UFS_CLK      (UFS_AP_AHB_BASE + 0x3124u) /* 0x20403124 */
+#define BIT_AP_AHB_UFS_CLK      0x40u
+#define REG_AP_AHB_UFS_CB       (UFS_AP_AHB_BASE + 0x311Cu) /* 0x2040311C */
+#define BIT_UFS_CB              0x6u          /* ufs config-bus clock        */
+#define BIT_UFS_REFCLK_ON       0x1u          /* M-PHY reference clock on     */
+#define REG_AP_AHB_UFS_LP       (UFS_AP_AHB_BASE + 0x3104u) /* 0x20403104 */
+#define BIT_UFS_LP              0x37000000u   /* low-power config            */
+#define BIT_UFS_FORCE_ISOL      0x08000000u   /* clear: drop PHY isolation    */
+
+/* AON_APB UFS enable (shares the AON_APB EB1 word at 0x64000004) + chip-version
+ * strap. DT: 0x64000004 aon_apb_ufs_en(bits12:11). */
+#define REG_AON_APB_UFS_EN      REG_AON_APB_EB1             /* 0x64000004 */
+#define BIT_AON_APB_UFS_EN      (BIT(11) | BIT(12))         /* 0x1800     */
+#define REG_AON_CHIP_VER        (AON_APB_BASE + 0x00F8u)    /* 0x640000F8 */
+#define UFS_CHIP_VER_V1         0x1u          /* this unit; enables M-PHY trim */
+
+/* UFS analog / M-PHY block (DT: ufs_analog_reg base 0x64560000). */
+#define UFS_ANA_BASE            0x64560000u
+#define REG_UFS_ANA_EN          (UFS_ANA_BASE + 0x0068u)    /* 0x64560068 */
+#define BIT_UFS_ANA_EN          BIT(3)        /* clear-then-set enable pulse  */
+/* Two M-PHY data lanes; lane1 = lane0 + 0x800. plat.c replays the SPL's
+ * per-lane register writes at these offsets (vendor field names unknown, so
+ * identified by offset; the operation is documented at each write site). */
+#define UFS_MPHY_L0             (UFS_ANA_BASE + 0xC000u)    /* 0x6456C000 */
+#define UFS_MPHY_L1             (UFS_ANA_BASE + 0xC800u)    /* 0x6456C800 */
+#define UFS_MPHY_O_01C          0x01Cu
+#define UFS_MPHY_O_048          0x048u   /* chip-v1 trim (lane0)             */
+#define UFS_MPHY_O_04C          0x04Cu   /* chip-v1 trim (lane0)             */
+#define UFS_MPHY_O_050          0x050u   /* lane0 only                       */
+#define UFS_MPHY_O_088          0x088u
+#define UFS_MPHY_O_08C          0x08Cu
+#define UFS_MPHY_O_0C4          0x0C4u
+#define UFS_MPHY_O_0CC          0x0CCu
+#define UFS_MPHY_O_0F0          0x0F0u
+#define UFS_MPHY_O_120          0x120u
+
+/* M-PHY / UFS VCC supply rails on the SC2730 PMIC (ADI slave window). Each LDO
+ * is enabled by CLEARING its power-down bit. vddemmccore (brought up in
+ * plat_bringup) doubles as the UFS device VCC. These are the extra M-PHY rails
+ * the UFS path needs on top of that. */
+#define ANA_LDO_VDDGEN0_PD_REG  (ADI_SLAVE_BASE + 0x181Cu)  /* 0x6422181C */
+#define BIT_LDO_VDDGEN0_PD      BIT(8)        /* vddgen0  (M-PHY)            */
+#define BIT_LDO_AVDD18_PD       BIT(2)        /* avdd18   (same register)    */
+#define ANA_LDO_AVDD12_PD_REG   (ADI_SLAVE_BASE + 0x194Cu)  /* 0x6422194C */
+#define BIT_LDO_AVDD12_PD       BIT(0)        /* avdd12   (M-PHY)            */
 
 #endif /* __SOC_UMS9230_H__ */

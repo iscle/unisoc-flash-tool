@@ -57,6 +57,9 @@ typedef struct {
 	uint32_t    unlock_fdl1_load;   /* iRAM: patched FDL1 payload load VA      */
 	uint32_t    unlock_fdl1_entry;  /* patched FDL1 _start (exec-lr jump)      */
 	uint32_t    unlock_fdl2_load;   /* DRAM: patched FDL2 base (entry = +0x200)*/
+	/* Boot storage-type strap register; (reg & 3) == 3 -> eMMC, else UFS. 0 if
+	 * this SoC has no such strap, in which case `init all` defaults to eMMC. */
+	uint32_t    storage_strap_reg;
 } soc_profile_t;
 
 static const soc_profile_t soc_profiles[] = {
@@ -96,9 +99,12 @@ static const soc_profile_t soc_profiles[] = {
 	 * Unlock chain addresses not yet characterized for this SoC -> unlock_* stay
 	 * 0 (unlock refuses until the patched-FDL load/entry layout is confirmed). */
 	{
-		.name             = "ums9230",
-		.iram_load        = 0x65000800u,
-		.exec_lr_slot     = 0x65015f58u,
+		.name              = "ums9230",
+		.iram_load         = 0x65000800u,
+		.exec_lr_slot      = 0x65015f58u,
+		/* qogirl6 boot storage strap (AON_APB 0x6400002C, low 2 bits). The
+		 * DOOGEE Note56X Pro reference unit reads != 3 -> UFS. */
+		.storage_strap_reg = 0x6400002Cu,
 	},
 };
 #define N_SOC (sizeof(soc_profiles) / sizeof(soc_profiles[0]))
@@ -133,7 +139,8 @@ static void usage(void)
 "  peek <addr> <len> [-o file]       read device memory (BSL_CMD_READ_FLASH, debug)\n"
 "  probe                             is the BootROM BSL answering? (HELLO+CONNECT)\n\n"
 "Agent (stage 1, payload running):\n"
-"  init  [plat|emmc|all]             bring up a peripheral on demand (default all)\n"
+"  init  [plat|emmc|ufs|all]         bring up a peripheral on demand (default all;\n"
+"                                    all auto-selects emmc/ufs from the boot strap)\n"
 "  info                              HELLO: chip/eMMC info, max chunk\n"
 "  ping                              liveness check\n"
 "  gpt                               read + print the GPT\n"
@@ -717,35 +724,68 @@ static int cmd_reset(da_ctx *c, int argc, char **argv)
 	return 0;
 }
 
+/* Issue one DA_INIT and print its result. */
+static int init_one(da_ctx *c, const char *name, uint32_t which)
+{
+	printf("init %-4s ... ", name);
+	fflush(stdout);
+	int rc = da_init(c, which);
+	printf("%s\n", rc == DA_OK ? "ok" : "FAILED");
+	return rc == DA_OK ? 0 : 1;
+}
+
 /* Bring up a peripheral on the running DA. Peripherals are NOT initialized at
  * boot; each is probed only by this command, so a hang or fault is isolated to
  * the init that triggered it (the DA stays enumerated; use pull-log to see how
- * far a failing init got). Order matters: `plat` before `emmc`. */
+ * far a failing init got). Order matters: `plat` before the storage backend.
+ *
+ * `all` brings up plat, then auto-selects the storage backend from the boot
+ * strap: for a SoC that exposes one, read it and pick eMMC ((reg & 3) == 3) or
+ * UFS; otherwise default to eMMC. After storage comes up the device's reported
+ * block size changes (512 -> 4096 for UFS), so the cached geometry is refreshed
+ * with a fresh HELLO before returning -- a later command in the same session
+ * must not keep the pre-init block size. */
 static int cmd_init(da_ctx *c, int argc, char **argv)
 {
-	static const struct { const char *name; uint32_t which; } tbl[] = {
-		{ "plat", DA_INIT_PLAT }, { "emmc", DA_INIT_EMMC },
-	};
 	const char *what = (argc >= 1) ? argv[0] : "all";
-	int all = !strcmp(what, "all");
-	size_t i;
-	int any = 0;
+	da_hello_t hi;
+	int rc;
 
-	for (i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
-		if (!all && strcmp(what, tbl[i].name))
-			continue;
-		any = 1;
-		printf("init %-4s ... ", tbl[i].name);
-		fflush(stdout);
-		int rc = da_init(c, tbl[i].which);
-		printf("%s\n", rc == DA_OK ? "ok" : "FAILED");
-		if (rc != DA_OK)
-			return 1;
+	if (!strcmp(what, "all")) {
+		uint32_t which = DA_INIT_EMMC;
+		const char *nm = "emmc";
+
+		if ((rc = init_one(c, "plat", DA_INIT_PLAT)) != 0)
+			return rc;
+
+		if (g_soc->storage_strap_reg) {
+			uint32_t v = 0;
+			if (da_read_reg(c, g_soc->storage_strap_reg, &v) == DA_OK) {
+				if ((v & 3u) != 3u) { which = DA_INIT_UFS; nm = "ufs"; }
+				printf("init: storage strap [0x%08x]=0x%08x -> %s\n",
+				       g_soc->storage_strap_reg, v, nm);
+			} else {
+				fprintf(stderr, "init: strap read failed, defaulting to emmc\n");
+			}
+		}
+		if ((rc = init_one(c, nm, which)) != 0)
+			return rc;
+	} else {
+		uint32_t which;
+		if (!strcmp(what, "plat"))      which = DA_INIT_PLAT;
+		else if (!strcmp(what, "emmc")) which = DA_INIT_EMMC;
+		else if (!strcmp(what, "ufs"))  which = DA_INIT_UFS;
+		else {
+			fprintf(stderr, "init: unknown target '%s' "
+				"(use: plat | emmc | ufs | all)\n", what);
+			return 2;
+		}
+		if ((rc = init_one(c, what, which)) != 0)
+			return rc;
 	}
-	if (!any) {
-		fprintf(stderr, "init: unknown target '%s' (use: plat | emmc | all)\n", what);
-		return 2;
-	}
+
+	/* Refresh cached geometry (block_size / sec_count / max_chunk). */
+	da_hello(c, &hi);
 	return 0;
 }
 
@@ -812,7 +852,12 @@ int main(int argc, char **argv)
 		return cmd_peek(rest, ra, wait_ms);
 
 	if (!strcmp(cmd, "autoload")) {
-		/* load then run an agent command after `--` */
+		/* load, then run one or more agent commands in a SINGLE session.
+		 * Commands after `--` are split on a literal `+` token and run in
+		 * order. A failing command does NOT abort the rest (so a trailing
+		 * `pull-log` still fetches the trace of a failed `init`), but the
+		 * first non-zero code is remembered and returned once all have run.
+		 * With no `+`, this behaves exactly like a single trailing command. */
 		int sep = -1, k;
 		for (k = 0; k < rest; k++)
 			if (!strcmp(ra[k], "--")) { sep = k; break; }
@@ -822,7 +867,20 @@ int main(int argc, char **argv)
 		da_ctx c;
 		if (agent_connect(&c, wait_ms, 1) != 0)
 			return 1;
-		int rc = run_agent_cmd(&c, ra[sep + 1], rest - sep - 2, ra + sep + 2);
+		int rc = 0;
+		int start = sep + 1;
+		for (k = sep + 1; k <= rest; k++) {
+			if (k == rest || !strcmp(ra[k], "+")) {
+				if (k > start) {
+					int grc = run_agent_cmd(&c, ra[start],
+								k - start - 1,
+								ra + start + 1);
+					if (grc != 0 && rc == 0)
+						rc = grc;
+				}
+				start = k + 1;
+			}
+		}
 		usb_close(c.dev);
 		return rc;
 	}

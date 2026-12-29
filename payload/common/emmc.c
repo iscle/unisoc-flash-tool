@@ -1,6 +1,20 @@
 /*
  * eMMC driver for the Unisoc/Spreadtrum download agent.
  *
+ * STORAGE-TYPE NOTE: qogirl6/UMS9230 boards ship with EITHER eMMC (SDHCI at
+ * EMMC_BASE_ADDR) or UFS (UFSHCI at 0x20200000); the BootROM strap at
+ * 0x6400002C bit[1:0] selects which (==3 -> eMMC, else UFS). This driver is for
+ * the eMMC variant. It has NOT been exercised on hardware for UMS9230: the
+ * reference unit (DOOGEE Note56X Pro) is a UFS device, so its SDHCI bus is empty
+ * and `init emmc` there fails at CMD1 (SEND_OP_COND) with a Command Timeout --
+ * expected, nothing is on the bus. The command-engine, clock-divider and reset
+ * sequence were cross-checked against the stock vendor eMMC SPL and match; the
+ * driver is believed correct for an actual eMMC-variant qogirl6 board but is
+ * carried as UNVERIFIED-ON-HARDWARE until one is available. For UFS units use
+ * the UFS driver instead. (See also the vendor-confirmed eMMC deltas noted in
+ * the project memory: vddgen0 IO rail, SDHCI +0x208 delay-inversion, pre/post
+ * CMD0 delays, cmd-inhibit wait, clock mux 4.)
+ *
  * SDHCI "v40" in Host Version 4 mode, SDMA with 64-bit addressing. This
  * controller is DMA-only: the Transfer Mode DMA-Enable bit reads back as 1 even
  * when written 0, so the Buffer Data Port (PIO) path is never taken by the
@@ -31,7 +45,7 @@
 
 /* Per-command completion timeouts (microsecond poll budget). */
 #define TMO_CMD           100000u      /* 100 ms */
-#define TMO_DATA          2000000u     /* 2 s    */
+#define TMO_DATA          1000000u     /* 1 s    */
 #define TMO_BUSY          5000000u     /* 5 s (erase/switch busy)    */
 
 static emmc_info_t s_info;
@@ -100,6 +114,11 @@ static void reset_all(void)
 	EMMC->EMMC_CLK_CTRL |= CLK_RST_ALL;
 	while ((EMMC->EMMC_CLK_CTRL & CLK_RST_ALL) && --cnt)
 		udelay(1);
+	/* RESET_ALL wipes the register, clearing SDHCI_HW_RESET_CARD and so
+	 * holding the eMMC in hardware reset (it then ignores every command).
+	 * Release it and give the card its reset-recovery time before CMD0. */
+	EMMC->EMMC_CLK_CTRL |= CLK_HW_RESET_CARD;
+	mdelay(2);
 }
 
 static void reset_cmd_dat(void)
@@ -277,7 +296,13 @@ int emmc_init(void)
 	s_info.block_size = EMMC_BLOCK_SIZE;
 	s_info.rca = 1;
 
-	/* Same order as the BSP: controller reset, clocks, then mode select. */
+	LOG("emmc: init begin base=%p clkctrl=%08x\n",
+	    (void *)EMMC, EMMC->EMMC_CLK_CTRL);
+
+	/* Same order as the BSP: controller reset, clocks, then mode select.
+	 * Note: this controller is external-PMIC powered -- the SDHCI Power
+	 * Control byte in HOST_CTL1[15:8] is not implemented (reads back 0), so
+	 * VCC comes solely from the PMIC vddemmccore LDO brought up in plat. */
 	reset_all();
 
 	/* Data timeout counter = max. */
@@ -292,6 +317,7 @@ int emmc_init(void)
 		return ERROR;
 	}
 	sd_clk(true);
+	LOG("emmc: int clock stable\n");
 	EMMC->HOST_CTL2 |= HC2_ENABLE_64BIT;        /* 64-bit addressing     */
 	EMMC->HOST_CTL1 &= ~HC1_DMA_SEL_MASK;       /* SDMA                  */
 	EMMC->HOST_CTL1 &= ~(HC1_BUSWIDTH_4BIT | HC1_BUSWIDTH_8BIT);
@@ -299,46 +325,74 @@ int emmc_init(void)
 	EMMC->INT_SIG_EN = 0;                       /* polled, no IRQ line   */
 
 	/* CMD0: go idle. */
+	LOG("emmc: CMD0 go-idle\n");
 	emmc_cmd(MMC_GO_IDLE_STATE, 0, RSP_NONE, 0, false, 0, 0, NULL, TMO_CMD);
 	mdelay(2);
 
-	/* CMD1: send op cond, poll power-up (OCR bit31). */
+	/* CMD1: send op cond, poll power-up (OCR bit31). A present, clocked card
+	 * ACKs every CMD1 while it ramps (busy bit 0) and sets bit31 within ~1 s;
+	 * it does NOT return a command error. So bound the poll two ways: ~2 s of
+	 * "still ramping" (SUCCESS, busy=0), OR a few consecutive hard command
+	 * errors -- which mean the bus/clock is wrong, not a slow card, so there
+	 * is nothing to wait for. Either way emmc_init returns a NAK quickly
+	 * instead of spinning for ~100 s and starving the command loop. */
+	LOG("emmc: CMD1 op-cond\n");
 	{
-		int cnt = 1000;
+		int cnt = 400;        /* ~2 s at 5 ms/iteration while ramping */
+		int err = 0;
 		int ok = 0;
 		while (cnt--) {
-			if (emmc_cmd(MMC_SEND_OP_COND, MMC_OCR_ARG, RSP_R3,
-				     0, false, 0, 0, NULL, TMO_CMD) == SUCCESS &&
-			    (s_resp[0] & MMC_OCR_POWERUP)) {
+			int r = emmc_cmd(MMC_SEND_OP_COND, MMC_OCR_ARG, RSP_R3,
+					 0, false, 0, 0, NULL, TMO_CMD);
+			if (r != SUCCESS) {
+				if (++err >= 3) {
+					LOG("emmc: CMD1 cmd-error x%d\n", err);
+					break;
+				}
+				continue;
+			}
+			err = 0;
+			if (s_resp[0] & MMC_OCR_POWERUP) {
 				ok = 1;
 				break;
 			}
 			mdelay(5);
 		}
 		if (!ok) {
-			LOG("emmc: CMD1 no power-up\n");
+			LOG("emmc: CMD1 no power-up (last ocr=%08x)\n", s_resp[0]);
 			return ERROR;
 		}
+		LOG("emmc: powered up ocr=%08x\n", s_resp[0]);
 	}
 
 	/* CMD2: all send CID. */
+	LOG("emmc: CMD2 all-send-cid\n");
 	if (emmc_cmd(MMC_ALL_SEND_CID, 0, RSP_R2, 0, false, 0, 0, NULL,
-		     TMO_CMD) != SUCCESS)
+		     TMO_CMD) != SUCCESS) {
+		LOG("emmc: CMD2 failed\n");
 		return ERROR;
+	}
 	s_info.cid[0] = s_resp[0];
 	s_info.cid[1] = s_resp[1];
 	s_info.cid[2] = s_resp[2];
 	s_info.cid[3] = s_resp[3];
 
 	/* CMD3: set RCA. CMD7: select. */
+	LOG("emmc: CMD3 set-rca\n");
 	if (emmc_cmd(MMC_SET_RELATIVE_ADDR, (uint32_t)s_info.rca << 16, RSP_R1,
-		     0, false, 0, 0, NULL, TMO_CMD) != SUCCESS)
+		     0, false, 0, 0, NULL, TMO_CMD) != SUCCESS) {
+		LOG("emmc: CMD3 failed\n");
 		return ERROR;
+	}
+	LOG("emmc: CMD7 select\n");
 	if (emmc_cmd(MMC_SELECT_CARD, (uint32_t)s_info.rca << 16, RSP_R1,
-		     0, false, 0, 0, NULL, TMO_CMD) != SUCCESS)
+		     0, false, 0, 0, NULL, TMO_CMD) != SUCCESS) {
+		LOG("emmc: CMD7 failed\n");
 		return ERROR;
+	}
 
 	/* CMD8: read EXT_CSD (512 bytes, single block) to learn capacity. */
+	LOG("emmc: CMD8 ext-csd read (buf=%p)\n", (void *)ext_csd);
 	if (emmc_cmd(MMC_SEND_EXT_CSD, 0, RSP_R1, TM_DMA_EN | TM_DIR_READ,
 		     true, 512, 1, ext_csd, TMO_DATA) != SUCCESS) {
 		LOG("emmc: EXT_CSD read failed\n");

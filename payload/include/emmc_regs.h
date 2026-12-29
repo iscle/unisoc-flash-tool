@@ -87,6 +87,13 @@ typedef struct {
 #define CLK_RST_ALL        BIT(24)
 #define CLK_RST_DAT        BIT(25)
 #define CLK_RST_CMD        BIT(26)
+/* SPRD vendor bit in the SDHCI Software Reset byte (0x2F -> bit 27 of 0x2C):
+ * the eMMC hardware reset (RST_n) control. 1 = normal, 0 = card held in reset.
+ * SDHCI_RESET_ALL wipes the whole register and so clears this bit, which holds
+ * the card in reset and makes it ignore every command (CMD1 Command Timeout).
+ * It MUST be re-asserted after a full reset -- mainline sdhci-sprd preserves it
+ * on every write to this register. */
+#define CLK_HW_RESET_CARD  BIT(27)
 
 /* INT_STA normal [15:0] */
 #define INT_CMD_COMPLETE   BIT(0)

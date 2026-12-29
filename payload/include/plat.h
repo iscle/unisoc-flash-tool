@@ -30,4 +30,11 @@ void     plat_bringup(void);
  * Called by usb_init() before soft-connect. Per-SoC implementation. */
 void     usb_phy_init(void);
 
+/* Bring up the UFS M-PHY: enable the controller/analog clocks and the M-PHY
+ * supply rails, replay the vendor M-PHY register sequence and pulse the UFS
+ * controller reset, leaving the controller ready for HCE. Called once at the
+ * top of ufs_init() (mirrors usb_phy_init). Defined only by SoCs that have a
+ * UFS controller; others do not reference it. */
+void     ufs_phy_init(void);
+
 #endif /* __PLAT_H__ */
