@@ -267,14 +267,19 @@
  *     #1 showed cached descriptors never saw the controller's completion
  *     writeback; mapping this window NC makes a writeback CPU-visible with no
  *     cache maintenance. This finicky coherency path is hardware-proven -- do
- *     NOT change it. The controller's reachable window is 0x65012000..0x65021000
- *     (descriptors at the base, UTMRD proven reached at the top in PR #1).
+ *     NOT change it. Descriptor DMA is proven only for the low arena at
+ *     0x65012000 (adopted by the reachability sweep). The UTMRD at 0x65016000
+ *     is submitted but never exercised by a task-mgmt request, so nothing above
+ *     the descriptor arena is a validated DMA aperture -- the earlier
+ *     0x65017000 data placement raised a controller SYSTEM_BUS_FATAL on the
+ *     first real data DMA because that region was never reached.
  *
  *   - The same controller DMAs BULK DATA into s_data. This is now CACHED (see
  *     UFS_DATA_CACHED): the throughput bottleneck was the CPU copying the data
  *     out of the uncached bounce at ~3 MB/s (mmu.c's uncached-iRAM penalty), so
- *     the data bounce lives in the CACHED slice of the proven UFS-reachable
- *     window with explicit cache maintenance around each transfer (ufs.c). The
+ *     the data bounce lives CACHED at 0x65013000 -- the same low address the
+ *     hardware-proven PR #1 uncached bounce used -- with explicit cache
+ *     maintenance around each transfer (ufs.c). The
  *     DMA sees physical SRAM regardless of the CPU cache attribute; only the
  *     CPU-side copy/CRC speed changes. Unlike the descriptors, no completion
  *     writeback is interpreted from this buffer, so caching it is safe given
@@ -292,25 +297,29 @@
  * this UFS unit (proto.c routes UFS data straight through iobuf, bouncing only
  * via s_data; the eMMC path that uses dmabuf is never taken here).
  *
- * Layout (NC descriptor window low + CACHED data/park above; iobuf in low .bss):
- *   0x65012000  UFS_DMA_BASE     candidate arena 0 (UTRD/UCD/sense;+s_data      NC
- *                                 only when UFS_DATA_CACHED=0)
- *   0x65013000                   candidate arena 1                              NC
+ * Layout (one NC descriptor window with a CACHED data slice carved inside it;
+ * park high; iobuf in low .bss):
+ *   0x65012000  UFS_DMA_BASE     descriptor arena (UTRD/UCD/sense)              NC
+ *   0x65013000  DA_UFS_DATA_ADDR UFS bulk-data bounce (8 KiB) when cached       WB
+ *                                 (uncached in-arena bounce when CACHED=0)      NC
+ *   0x65015000                   spare                                          NC
  *   0x65016000  UFS_UTMRD_ADDR   task-management list                           NC
- *   0x65017000  = uncached window end (UFS_DMA_BASE + UFS_DMA_SIZE)
- *   0x65017000  DA_UFS_DATA_ADDR cached UFS bulk-data bounce (8 KiB)            WB
+ *   0x65017000  = DMA window end (UFS_DMA_BASE + UFS_DMA_SIZE)
  *   0x65019000  DA_DMABUF_ADDR   cached eMMC staging (parked, unused on UFS)    WB
  *   0x6501b000  .. free iRAM (proven backed to 0x65022000)
- * The data bounce stays inside the proven UFS-reachable 0x65012000..0x65021000;
+ * The cached data bounce sits at 0x65013000 -- exactly where the hardware-proven
+ * (PR #1) uncached bounce lived, so the controller provably reaches it; mmu.c
+ * carves those two pages WB while the rest of the window stays NC. The WB
+ * mapping only changes CPU-side copy/CRC speed (the DMA sees physical SRAM).
  * ufs.c carries _Static_asserts guarding the window, data bounce and park. */
 #define UFS_DMA_BASE            DA_IRAM_END               /* 0x65012000 */
-#define UFS_DMA_SIZE            0x00005000u               /* 20 KiB NC -> 0x65017000 */
+#define UFS_DMA_SIZE            0x00005000u               /* 20 KiB UFS arena -> 0x65017000 */
 
 /* UFS bulk-data bounce: CACHED + UFS-DMA-reachable (ufs.c does the maintenance).
  * Set UFS_DATA_CACHED 0 to fall back to an uncached in-arena bounce if the UFS
  * master turns out not to be cache-coherent-safe (data SHA mismatch on test). */
 #define UFS_DATA_CACHED         1
-#define DA_UFS_DATA_ADDR        0x65017000u               /* cached, 8 KiB, UFS-reachable -> 0x65019000 */
+#define DA_UFS_DATA_ADDR        0x65013000u               /* cached, 8 KiB, in-window proven-reachable -> 0x65015000 */
 #define DA_DMABUF_ADDR          0x65019000u               /* cached eMMC staging (parked, unused on UFS) */
 
 /* Per-frame chunk + buffer sizing (override the config.h defaults; soc.h is

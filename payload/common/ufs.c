@@ -94,45 +94,44 @@
 #define UFS_DATA_BYTES   DA_EMMC_STAGE                      /* 8 KiB bounce (one stage) */
 #define UFS_UTMRD_ADDR   (UFS_DMA_BASE + UFS_DMA_SIZE - 0x1000u)
 
-/* Reachability-sweep candidate descriptor bases (absolute values depend on
- * UFS_DMA_BASE = DA_IRAM_END = 0x65012000: 0x65012000, 0x65013000). Test #1's
- * cached descriptors never got a writeback; these probe uncached SRAM offsets
- * and the first the controller completes a NOP into wins (test #2: the lowest,
- * 0x65012000, works -- it was cache, not reachability). Each needs a 0x3000
- * arena (descriptors + sense + 8 KiB bounce) that stays below the UTMRD page.
- * The uncached window is now only 20 KiB (the cached frame/staging buffers were
- * moved out to the high iRAM region for fast CRC/copy), so the sweep is the two
- * lowest page-aligned bases and the top arena end (0x65013000 + 0x3000) ==
- * UFS_UTMRD_ADDR (0x65016000) -- exhaustive for the window. */
+/* Reachability-sweep candidate descriptor bases. Test #1's cached descriptors
+ * never got a writeback; these probe uncached SRAM offsets and the first the
+ * controller completes a NOP into wins (test #2: the lowest, 0x65012000, works
+ * -- it was cache, not reachability). Candidate 0 (0x65012000) is adopted on
+ * this unit and the sweep breaks on the first success. In the UNCACHED-bounce
+ * build a second candidate (0x65013000) is a fallback; in the CACHED build that
+ * page IS the fixed data bounce (DA_UFS_DATA_ADDR = 0x65013000), so it is
+ * excluded -- probing it would run cached descriptors with no maintenance and,
+ * if adopted, collide with the bounce. */
 static const uint32_t s_cand[] = {
 	UFS_DMA_BASE + 0x0000u,   /* at the DA ceiling (adopted on test #2) */
+#if !UFS_DATA_CACHED
 	UFS_DMA_BASE + 0x1000u,   /* by the vendor SPL's 0x65011800 spot    */
+#endif
 };
 
-/* UFS controller's proven-reachable iRAM window (descriptors at the base in
- * test #2, UTMRD at the top in PR #1): the cached data bounce must stay inside
- * it, and the stock SPL's descriptor spot (0x65011800) lies just below it. */
-#define UFS_REACH_TOP    (UFS_DMA_BASE + 0xF000u)          /* 0x65021000 */
-
-/* Build-time layout guards for the hand-packed uncached window + the cached
- * data bounce + the parked staging buffer: the candidate arenas, the UTMRD, the
- * data bounce and dmabuf must neither overlap nor overrun the proven-backed
- * 64 KiB iRAM region above the image. iobuf is NOT here -- it lives in low .bss
- * (USB DMA cannot reach the high window), bounded by DA_IRAM_HARD_CEIL. */
+/* Build-time layout guards for the hand-packed DMA window + the cached data
+ * bounce + the parked staging buffer: the descriptor arena, the UTMRD, the data
+ * bounce and dmabuf must neither overlap nor overrun the proven-backed 64 KiB
+ * iRAM region above the image. iobuf is NOT here -- it lives in low .bss (USB
+ * DMA cannot reach the high window), bounded by DA_IRAM_HARD_CEIL. */
+_Static_assert(UFS_UTMRD_ADDR + 0x1000u <= UFS_DMA_BASE + UFS_DMA_SIZE,
+	       "UTMRD page falls outside the DMA window");
+#if UFS_DATA_CACHED
+/* The cached bounce is a WB slice carved inside the NC window at the page right
+ * after the descriptor arena -- exactly where PR #1's hardware-proven uncached
+ * bounce sat, so the controller provably reaches it (mmu.c maps these pages WB;
+ * the DMA sees physical SRAM regardless). */
+_Static_assert(DA_UFS_DATA_ADDR == UFS_DMA_BASE + UFS_DATA_OFF,
+	       "cached UFS data bounce must follow the descriptor page");
+_Static_assert((DA_UFS_DATA_ADDR & 0xfffu) == 0u && (UFS_DATA_BYTES & 0xfffu) == 0u,
+	       "cached UFS data bounce must occupy whole 4 KiB pages");
+_Static_assert(DA_UFS_DATA_ADDR + UFS_DATA_BYTES <= UFS_UTMRD_ADDR,
+	       "cached UFS data bounce overruns the UTMRD page");
+#else
 _Static_assert((UFS_DMA_BASE + 0x1000u) + UFS_DATA_OFF + UFS_DATA_BYTES
 		       <= UFS_UTMRD_ADDR,
 	       "top candidate arena overruns the UTMRD page");
-_Static_assert(UFS_UTMRD_ADDR + 0x1000u <= UFS_DMA_BASE + UFS_DMA_SIZE,
-	       "UTMRD page falls outside the uncached DMA window");
-#if UFS_DATA_CACHED
-_Static_assert(DA_UFS_DATA_ADDR >= UFS_DMA_BASE + UFS_DMA_SIZE,
-	       "cached UFS data bounce must sit above the uncached window");
-_Static_assert((DA_UFS_DATA_ADDR & (64u - 1u)) == 0u,
-	       "cached UFS data bounce must be cache-line aligned");
-_Static_assert(DA_UFS_DATA_ADDR + UFS_DATA_BYTES <= UFS_REACH_TOP,
-	       "cached UFS data bounce outside the proven UFS-reachable window");
-_Static_assert(DA_UFS_DATA_ADDR + UFS_DATA_BYTES <= DA_DMABUF_ADDR,
-	       "cached UFS data bounce overlaps the parked staging buffer");
 #endif
 #ifdef DA_DMABUF_ADDR
 _Static_assert(UFS_DMA_BASE + UFS_DMA_SIZE <= DA_DMABUF_ADDR,
