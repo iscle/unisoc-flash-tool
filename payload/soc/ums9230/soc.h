@@ -43,11 +43,11 @@
 /* ---- iRAM scratch / MMU ------------------------------------------------ *
  * EXT_CSD scratch and the MMU page tables use ordinary aligned .bss
  * (DA_EXTCSD_ADDR / PGTABLE_*_ADDR left undefined); mmu.c caches the 2 MiB
- * iRAM block located from DA_LOAD_ADDRESS. The UFS data path instead pins its
- * staging + wire-frame buffers (DA_DMABUF_ADDR / DA_IOBUF_ADDR) at fixed
- * addresses in the high iRAM window -- see "UFS DMA window + cached data
- * buffers" below, which also raises the per-frame chunk for throughput.
- * Note DA_LOAD_ADDRESS itself is still a placeholder (see above). */
+ * iRAM block located from DA_LOAD_ADDRESS. The UFS path parks its (UFS-unused)
+ * eMMC staging buffer at a fixed high address via DA_DMABUF_ADDR; the USB wire
+ * frame (iobuf) stays in low .bss because USB DMA reaches only low iRAM -- see
+ * "UFS DMA window + buffer placement" below, which also raises the per-frame
+ * chunk for throughput. Note DA_LOAD_ADDRESS itself is still a placeholder. */
 
 /* ---- Controller bases (consumed by the shared drivers) ---------------- */
 #define USB_BASE_ADDR       0x64900000u  /* SPRD_USB_BASE (Mentor MUSB regs) */
@@ -258,49 +258,56 @@
 #define ANA_LDO_AVDD12_PD_REG   (ADI_SLAVE_BASE + 0x194Cu)  /* 0x6422194C */
 #define BIT_LDO_AVDD12_PD       BIT(0)        /* avdd12   (M-PHY)            */
 
-/* ---- UFS DMA window + cached data buffers ----------------------------- *
- * The 64 KiB of iRAM above the DA image (DA_IRAM_END .. +0x10000) is proven
- * backed -- both the vendor SPL and this driver used it up to 0x65021000 (the
- * UTMRD) on hardware -- and lies inside mmu.c's single 2 MiB iRAM block
- * (0x65000000..0x65200000). The MMU splits it in two:
+/* ---- UFS DMA window + buffer placement -------------------------------- *
+ * TWO different DMA masters touch iRAM here, and they do NOT share a reachable
+ * window -- a fact learned the hard way (see the USB note below):
  *
- *   - A LOW UNCACHED (Normal Non-Cacheable) window holds everything the UFS
- *     controller DMAs to/from: the UTRD/UCD descriptor arenas, the SCSI data
- *     bounce (s_data) and the UTMRD. Test #1 showed cached descriptors never
- *     saw the controller's completion writeback; mapping exactly this window NC
- *     makes a writeback CPU-visible with no cache maintenance, while still
- *     allowing ordinary byte/unaligned CPU access (unlike Device memory).
+ *   - The UFS controller completes into a LOW UNCACHED (Normal Non-Cacheable)
+ *     window: the UTRD/UCD descriptor arenas, the SCSI data bounce (s_data) and
+ *     the UTMRD. Test #1 showed cached descriptors never saw the controller's
+ *     completion writeback; mapping exactly this window NC makes a writeback
+ *     CPU-visible with no cache maintenance, while still allowing ordinary
+ *     byte/unaligned CPU access (unlike Device memory). This is the test-#2
+ *     layout and is hardware-proven for UFS read+write.
  *
- *   - A HIGH CACHED (Normal write-back) region holds the proto staging buffer
- *     (dmabuf) and the wire-frame buffer (iobuf). The UFS master never touches
- *     these -- they are pure CPU buffers -- so caching them keeps the CRC32 and
- *     the dmabuf->iobuf copy off slow uncached memory (uncached iRAM capped
- *     copy+CRC at ~1.8 MB/s on sc9832e; see mmu.c). Growing iobuf here lets one
- *     USB frame carry a 32 KiB chunk (4x the 8 KiB default), cutting the
- *     synchronous per-frame USB round-trips that -- not the UFS link nor the
- *     USB2-HS bandwidth -- had capped throughput at ~2 MB/s.
+ *   - The MUSB USB engine DMAs the wire frame to/from iobuf (rxbuf/txbuf).
+ *     HARDWARE FACT (regression on commit e74a3a2): putting iobuf in the HIGH
+ *     iRAM window (0x65019000) made USB DMA silently fail -- the DA loaded and
+ *     enumerated but HELLO never completed (RX/TX DMA timed out). USB DMA on
+ *     this family reaches only a LOW iRAM window, the same class of quirk the
+ *     eMMC SDMA master has. So anything the USB engine DMAs MUST live in low,
+ *     USB-DMA-proven memory -- i.e. ordinary .bss, where USB has worked in every
+ *     build. iobuf is therefore NOT pinned here; proto.c keeps it in .bss and
+ *     the DA_IRAM_HARD_CEIL linker ASSERT keeps iobuf + stack below the ceiling.
+ *     DA_MAX_CHUNK is sized so the whole frame still fits there.
  *
- * Layout (64-aligned; ufs.c owns the per-candidate arena layout):
- *   0x65012000  UFS_DMA_BASE    candidate arena 0 (UTRD/UCD/sense/s_data)
- *   0x65013000                  candidate arena 1
- *   0x65016000  UFS_UTMRD_ADDR  task-management list
+ * The cached staging buffer dmabuf is pinned just above the uncached window
+ * (DA_DMABUF_ADDR), out of .bss, purely to free low iRAM for a bigger iobuf: on
+ * the UFS path it is UNUSED (proto.c reads/writes UFS data straight through the
+ * low iobuf, bouncing only via the uncached s_data), and the eMMC path that
+ * does use it is never taken on this UFS unit. So NO USB- or UFS-DMA buffer sits
+ * in the high window; only an untouched park does.
+ *
+ * Layout (uncached low window + parked staging; iobuf lives in low .bss):
+ *   0x65012000  UFS_DMA_BASE    candidate arena 0 (UTRD/UCD/sense/s_data)  NC
+ *   0x65013000                  candidate arena 1                          NC
+ *   0x65016000  UFS_UTMRD_ADDR  task-management list                       NC
  *   0x65017000  = uncached window end (UFS_DMA_BASE + UFS_DMA_SIZE)
- *   0x65017000  DA_DMABUF_ADDR  cached staging    (DA_EMMC_STAGE = 8 KiB)
- *   0x65019000  DA_IOBUF_ADDR   cached wire frame (DA_MAX_FRAME  = 32 KiB+)
- *   0x65021040  iobuf end       (0xFC0 below the 0x65022000 proven-backed top)
- * ufs.c carries _Static_asserts that nothing here overlaps or overruns. */
+ *   0x65017000  DA_DMABUF_ADDR  cached eMMC staging (unused on UFS), 8 KiB
+ *   0x65019000  .. free high iRAM (proven backed to 0x65022000)
+ * ufs.c carries _Static_asserts that the low window + park do not overrun. */
 #define UFS_DMA_BASE            DA_IRAM_END               /* 0x65012000 */
 #define UFS_DMA_SIZE            0x00005000u               /* 20 KiB NC -> 0x65017000 */
-#define DA_DMABUF_ADDR          0x65017000u               /* cached, 8 KiB  staging */
-#define DA_IOBUF_ADDR           0x65019000u               /* cached, 32 KiB+ frame  */
+#define DA_DMABUF_ADDR          0x65017000u               /* cached eMMC staging (unused on UFS) */
 
 /* Per-frame chunk + buffer sizing (override the config.h defaults; soc.h is
- * included before config.h applies its #ifndef fallbacks). The chunk is raised
- * to 32 KiB to cut USB round-trips; staging stays 8 KiB so s_data and the
- * uncached window do not grow (do_read/do_write loop over the chunk in 8 KiB
- * stages, exactly as the eMMC path already does on sc9832e). */
-#define DA_MAX_CHUNK            0x8000u                   /* 32 KiB = 8 x 4 KiB blocks */
-#define DA_MAX_FRAME            0x8040u                   /* HDR+io+32 KiB+CRC, 64-aligned */
+ * included before config.h applies its #ifndef fallbacks). iobuf lives in low
+ * .bss (USB-DMA-reachable), so the chunk is capped by what fits below the
+ * 0x65012000 ceiling with room for the stack: 16 KiB (2x the 8 KiB default).
+ * Staging stays 8 KiB so s_data and the uncached window do not grow; do_read/
+ * do_write loop over the chunk in 8 KiB stages. */
+#define DA_MAX_CHUNK            0x4000u                   /* 16 KiB = 4 x 4 KiB blocks */
+#define DA_MAX_FRAME            0x4040u                   /* HDR+io+16 KiB+CRC, 64-aligned */
 #define DA_EMMC_STAGE           0x2000u                   /* 8 KiB per UFS SCSI transfer */
 
 #endif /* __SOC_UMS9230_H__ */

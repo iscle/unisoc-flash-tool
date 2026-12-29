@@ -96,21 +96,21 @@ static const uint32_t s_cand[] = {
 	UFS_DMA_BASE + 0x1000u,   /* by the vendor SPL's 0x65011800 spot    */
 };
 
-/* Build-time layout guards for the hand-packed window + cached buffers: the
- * candidate arenas, the UTMRD and the cached dmabuf/iobuf must neither overlap
- * nor overrun the proven-backed 64 KiB iRAM region above the image. */
+/* Build-time layout guards for the hand-packed uncached window + the parked
+ * staging buffer: the candidate arenas, the UTMRD and the (UFS-unused) cached
+ * dmabuf must neither overlap nor overrun the proven-backed 64 KiB iRAM region
+ * above the image. iobuf is NOT here -- it lives in low .bss (USB DMA cannot
+ * reach the high window), bounded by the DA_IRAM_HARD_CEIL linker ASSERT. */
 _Static_assert((UFS_DMA_BASE + 0x1000u) + UFS_DATA_OFF + UFS_DATA_BYTES
 		       <= UFS_UTMRD_ADDR,
 	       "top candidate arena overruns the UTMRD page");
 _Static_assert(UFS_UTMRD_ADDR + 0x1000u <= UFS_DMA_BASE + UFS_DMA_SIZE,
 	       "UTMRD page falls outside the uncached DMA window");
-#if defined(DA_DMABUF_ADDR) && defined(DA_IOBUF_ADDR)
+#ifdef DA_DMABUF_ADDR
 _Static_assert(UFS_DMA_BASE + UFS_DMA_SIZE <= DA_DMABUF_ADDR,
-	       "uncached DMA window overlaps the cached staging buffer");
-_Static_assert(DA_DMABUF_ADDR + DA_EMMC_STAGE <= DA_IOBUF_ADDR,
-	       "cached staging buffer overlaps the cached wire frame");
-_Static_assert(DA_IOBUF_ADDR + DA_MAX_FRAME <= UFS_DMA_BASE + 0x10000u,
-	       "cached wire frame overruns the 64 KiB iRAM safe top");
+	       "uncached DMA window overlaps the parked staging buffer");
+_Static_assert(DA_DMABUF_ADDR + DA_EMMC_STAGE <= UFS_DMA_BASE + 0x10000u,
+	       "parked staging buffer overruns the 64 KiB iRAM safe top");
 #endif
 
 static ufs_info_t s_info;
