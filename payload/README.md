@@ -107,7 +107,7 @@ confirmed.
 |-----------|-------|------------------|----------|-------------|---------|
 | `sc9832e` | ✅    | ✅               | ✅       | n/a         | n/a     |
 | `ums512`  | 🔧    | ⚠️               | ⚠️       | n/a         | n/a     |
-| `ums9230` | ✅    | ✅               | ⚠️ ¹     | ✅          | 🔧 ²    |
+| `ums9230` | ✅    | ✅               | ⚠️ ¹     | ✅          | ✅ ²    |
 
 Legend: ✅ verified on real hardware · 🔧 builds clean, not hardware-tested (or
 exercised but not yet working) · ⚠️ untested / unknown · n/a not present on this
@@ -116,10 +116,14 @@ SoC (no UFS controller on sc9832e/ums512 — no `UFS_BASE_ADDR`).
 ¹ The ums9230 reference unit (DOOGEE Note56X Pro) is a **UFS** device; its SDHCI
   bus is empty, so the eMMC driver cannot be exercised there and is carried
   UNVERIFIED-ON-HARDWARE.
-² UFS read/write is **under active debug**: on hardware the link comes up and the
-  controller retires the transfer doorbell, but performs no descriptor writeback
-  yet (an uncached-descriptor + descriptor-base-sweep fix is in progress). Not
-  working, and explicitly not verified.
+² UFS read/write is **hardware-verified** on the DOOGEE Note56X Pro. `init ufs`
+  brings up the link, drains the power-on UNIT ATTENTION via REQUEST SENSE, and
+  reports LU0 = 4096 B x 31,240,192 (~122 GiB). Reads match the stock backup
+  byte-for-byte (SHA-256 over the static `logo` and `reserve1` partitions, 16 MiB
+  total) and are deterministic; WRITE(10) was proven by flashing a modified block
+  to `reserve1`, reading the change back, then restoring the original byte-for-byte.
+  Descriptors live in an uncached (Normal Non-Cacheable) iRAM window. The HS-gear
+  switch (HS-G2+) is still deferred -- the link runs at the default low-speed gear.
 
 What is behind the ✅ cells:
 
@@ -131,8 +135,8 @@ What is behind the ✅ cells:
   agent loads at `0x65000800` via the host `--exec-lr` secure path, re-enumerates,
   and the framed protocol works bidirectionally. UFS **link-up** is likewise
   hardware-verified (the M-PHY replay + `DME_LINKSTARTUP` reach `HCS=0x0000000f`
-  — device present, both lists ready, UIC ready); only the transfer/writeback
-  path above the link is still being debugged.
+  — device present, both lists ready, UIC ready), and the full UFS read/write
+  path above the link is hardware-verified (see note ²).
 - **ums512** is build-clean only — nothing has been exercised on a T610/T618 yet;
   its iRAM ceiling and exec-LR slot (see `soc/ums512/soc.h`) are both unconfirmed.
 

@@ -16,7 +16,7 @@ vendor BSP code is reused.
 |-----|----------|----------|--------|
 | SC9832E | sharkle | SL8541E | brought up on real hardware — USB + eMMC read/write **verified** |
 | UMS512 | sharkl5pro | Tiger T610 / T618 | drivers transcribed from BSP; **not yet hardware-verified** |
-| UMS9230 | qogirl6 | Tiger T606 / T612 / T616 | USB bring-up + UFS link-up **verified** on a DOOGEE Note56X Pro; UFS read/write **under active debug**; device is UFS (no eMMC) |
+| UMS9230 | qogirl6 | Tiger T606 / T612 / T616 | USB bring-up, UFS link-up, and UFS read/write all **verified** on a DOOGEE Note56X Pro (read matches stock backup byte-for-byte; WRITE(10) proven on `reserve1` and restored); device is UFS (no eMMC) |
 
 See the per-capability matrix in [`payload/README.md`](payload/README.md#status--what-is-verified-here-vs-on-hardware)
 for exactly what is build-clean vs. exercised on silicon. Verification is
