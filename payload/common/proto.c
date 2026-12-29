@@ -33,10 +33,24 @@
  * payload is only ever inbound (WRITE) or outbound (READ), never both at once:
  * sharing one buffer (instead of separate rxbuf+txbuf) halves the high-iRAM
  * footprint. Handlers that reuse the buffer for their response first copy any
- * request fields they still need. */
+ * request fields they still need.
+ *
+ * A SoC may pin it at a fixed address via DA_IOBUF_ADDR (soc.h). ums9230 does,
+ * placing a 32 KiB CACHED frame buffer in the high iRAM window so a large UFS
+ * chunk fits without growing .bss -- the CRC32 and dmabuf->iobuf copy still run
+ * cached (fast), and the UFS master never touches it. A SoC that does not
+ * define it gets an ordinary aligned .bss buffer. */
+#ifdef DA_IOBUF_ADDR
+_Static_assert(DA_MAX_FRAME >= DA_HDR_SIZE + sizeof(da_io_t) + DA_MAX_CHUNK
+		       + DA_CRC32_SIZE,
+	       "DA_MAX_FRAME too small for a full WRITE chunk");
+static uint8_t *const rxbuf = (uint8_t *)(uintptr_t)DA_IOBUF_ADDR;
+static uint8_t *const txbuf = (uint8_t *)(uintptr_t)DA_IOBUF_ADDR;
+#else
 static uint8_t iobuf[DA_MAX_FRAME]  __attribute__((aligned(64)));
 static uint8_t *const rxbuf = iobuf;
 static uint8_t *const txbuf = iobuf;
+#endif
 
 /*
  * Block staging buffer for eMMC transfers (DA_EMMC_STAGE bytes).
@@ -47,6 +61,12 @@ static uint8_t *const txbuf = iobuf;
  * region and every read would come back as stale zeros. That SoC therefore
  * pins the buffer at a fixed address in the reachable window via DA_DMABUF_ADDR
  * (soc.h). A SoC that does not define it gets an ordinary aligned .bss buffer.
+ *
+ * ums9230 also defines DA_DMABUF_ADDR, for a different reason: it places this
+ * staging buffer (and iobuf) in the high iRAM window, kept CACHED, next to the
+ * uncached UFS descriptor window. The UFS master DMAs only into the driver's
+ * own uncached bounce, never into dmabuf, so dmabuf stays a plain cached CPU
+ * buffer and the per-stage copy out of it is fast.
  */
 #ifdef DA_DMABUF_ADDR
 static uint8_t *const dmabuf = (uint8_t *)(uintptr_t)DA_DMABUF_ADDR;

@@ -70,29 +70,48 @@
  * +0x400 (128-byte aligned, 0x480 long so it ends at +0x880), an 18-byte
  * REQUEST SENSE buffer at +0x900 (its own slot so a sense fetch during a retry
  * never clobbers staged write data), and the SCSI data bounce at +0x1000. The
- * UTMRD (task-management list, required by the controller but otherwise
+ * bounce is DA_EMMC_STAGE bytes (8 KiB) -- one proto staging transfer, not a
+ * whole chunk: do_read/do_write loop over the (now larger) chunk in staging
+ * units, so the uncached window stays small while the cached wire frame grows.
+ * The UTMRD (task-management list, required by the controller but otherwise
  * unused) sits alone in the window's top page, clear of every candidate. */
 #define UFS_UCD_OFF      0x400u
 #define UFS_SENSE_OFF    0x900u
 #define UFS_DATA_OFF     0x1000u
-#define UFS_DATA_BYTES   DA_MAX_CHUNK                       /* 8 KiB bounce */
+#define UFS_DATA_BYTES   DA_EMMC_STAGE                      /* 8 KiB bounce (one stage) */
 #define UFS_UTMRD_ADDR   (UFS_DMA_BASE + UFS_DMA_SIZE - 0x1000u)
 
 /* Reachability-sweep candidate descriptor bases (absolute values depend on
- * UFS_DMA_BASE = DA_IRAM_END = 0x65012000: 0x65012000, 0x65013000, 0x65016000,
- * 0x6501a000, 0x6501e000). Test #1's cached descriptors never got a writeback;
- * these probe several uncached SRAM offsets and the first the controller
- * completes into wins (test #2: the lowest, 0x65012000, works -- it was cache,
- * not reachability). Each needs a 0x3000 arena (descriptors + bounce) that
- * stays below the UTMRD page; the top candidate + 0x3000 == UFS_UTMRD_ADDR, so
- * the list is exhaustive for a 64 KiB window. */
+ * UFS_DMA_BASE = DA_IRAM_END = 0x65012000: 0x65012000, 0x65013000). Test #1's
+ * cached descriptors never got a writeback; these probe uncached SRAM offsets
+ * and the first the controller completes a NOP into wins (test #2: the lowest,
+ * 0x65012000, works -- it was cache, not reachability). Each needs a 0x3000
+ * arena (descriptors + sense + 8 KiB bounce) that stays below the UTMRD page.
+ * The uncached window is now only 20 KiB (the cached frame/staging buffers were
+ * moved out to the high iRAM region for fast CRC/copy), so the sweep is the two
+ * lowest page-aligned bases and the top arena end (0x65013000 + 0x3000) ==
+ * UFS_UTMRD_ADDR (0x65016000) -- exhaustive for the window. */
 static const uint32_t s_cand[] = {
 	UFS_DMA_BASE + 0x0000u,   /* at the DA ceiling (adopted on test #2) */
 	UFS_DMA_BASE + 0x1000u,   /* by the vendor SPL's 0x65011800 spot    */
-	UFS_DMA_BASE + 0x4000u,
-	UFS_DMA_BASE + 0x8000u,
-	UFS_DMA_BASE + 0xc000u,
 };
+
+/* Build-time layout guards for the hand-packed window + cached buffers: the
+ * candidate arenas, the UTMRD and the cached dmabuf/iobuf must neither overlap
+ * nor overrun the proven-backed 64 KiB iRAM region above the image. */
+_Static_assert((UFS_DMA_BASE + 0x1000u) + UFS_DATA_OFF + UFS_DATA_BYTES
+		       <= UFS_UTMRD_ADDR,
+	       "top candidate arena overruns the UTMRD page");
+_Static_assert(UFS_UTMRD_ADDR + 0x1000u <= UFS_DMA_BASE + UFS_DMA_SIZE,
+	       "UTMRD page falls outside the uncached DMA window");
+#if defined(DA_DMABUF_ADDR) && defined(DA_IOBUF_ADDR)
+_Static_assert(UFS_DMA_BASE + UFS_DMA_SIZE <= DA_DMABUF_ADDR,
+	       "uncached DMA window overlaps the cached staging buffer");
+_Static_assert(DA_DMABUF_ADDR + DA_EMMC_STAGE <= DA_IOBUF_ADDR,
+	       "cached staging buffer overlaps the cached wire frame");
+_Static_assert(DA_IOBUF_ADDR + DA_MAX_FRAME <= UFS_DMA_BASE + 0x10000u,
+	       "cached wire frame overruns the 64 KiB iRAM safe top");
+#endif
 
 static ufs_info_t s_info;
 static bool       s_ready;
