@@ -17,12 +17,16 @@
  * region not being where the UFS master actually completes. This revision
  * removes BOTH as variables in a single on-hardware pass:
  *
- *   - DMA memory is UNCACHED. The descriptor lists (UTRD/UTMRD), the command
- *     descriptor (UCD) and the SCSI data bounce all live in a dedicated window
+ *   - DESCRIPTOR memory is UNCACHED. The descriptor lists (UTRD/UTMRD) and the
+ *     command descriptor (UCD) live in a dedicated window
  *     [UFS_DMA_BASE, UFS_DMA_BASE+UFS_DMA_SIZE) that mmu.c maps Normal
  *     Non-Cacheable. The controller's writeback is therefore always visible to
  *     the CPU with no cache maintenance, and -- unlike Device memory -- the CPU
- *     may still use ordinary byte/unaligned access patterns on it.
+ *     may still use ordinary byte/unaligned access patterns on it. (The BULK
+ *     DATA bounce s_data is the exception: when UFS_DATA_CACHED it is a CACHED
+ *     buffer with explicit cache maintenance in scsi_rw10, because the CPU copy
+ *     out of uncached iRAM at ~3 MB/s was the throughput bottleneck. No
+ *     completion status is read from s_data, so only CPU-side speed changes.)
  *
  *   - The descriptor base is SWEPT, not hardcoded. ufs_init() probes several
  *     page-aligned bases across the window (all above the DA image and inside
@@ -46,6 +50,7 @@
 #include "ufs_regs.h"
 #include "common.h"
 #include "config.h"
+#include "cache.h"
 #include "plat.h"
 #include "log.h"
 
@@ -65,16 +70,24 @@
 #define UA_RETRIES       5u         /* CHECK-CONDITION / UNIT-ATTENTION drains */
 #define TMO_PWRMODE_MS   100u       /* HS power-mode-change completion   */
 
+/* Default the data-cache toggle off if the SoC did not opt in (keeps the
+ * proven uncached in-arena bounce for any future UFS SoC that has not vetted
+ * cached-DMA coherency for the UFS master). ums9230 defines it = 1 in soc.h. */
+#ifndef UFS_DATA_CACHED
+#define UFS_DATA_CACHED  0
+#endif
+
 /* Layout of one candidate arena inside the uncached DMA window. UTRD at the
  * base (1024-byte aligned since every candidate is page aligned), UCD at
- * +0x400 (128-byte aligned, 0x480 long so it ends at +0x880), an 18-byte
+ * +0x400 (128-byte aligned, 0x480 long so it ends at +0x880) and an 18-byte
  * REQUEST SENSE buffer at +0x900 (its own slot so a sense fetch during a retry
- * never clobbers staged write data), and the SCSI data bounce at +0x1000. The
- * bounce is DA_EMMC_STAGE bytes (8 KiB) -- one proto staging transfer, not a
- * whole chunk: do_read/do_write loop over the (now larger) chunk in staging
- * units, so the uncached window stays small while the cached wire frame grows.
- * The UTMRD (task-management list, required by the controller but otherwise
- * unused) sits alone in the window's top page, clear of every candidate. */
+ * never clobbers staged write data). The bulk SCSI data bounce (s_data) is
+ * DA_EMMC_STAGE bytes (8 KiB) -- one proto staging transfer, not a whole chunk:
+ * do_read/do_write loop over the chunk in staging units. When UFS_DATA_CACHED
+ * it lives in CACHED iRAM at DA_UFS_DATA_ADDR (fast CPU copy/CRC; the per-byte
+ * copy out of uncached iRAM at ~3 MB/s was the throughput bottleneck); when 0 it
+ * sits at arena +0x1000, uncached like the descriptors. The UTMRD (task-mgmt
+ * list, required but unused) sits alone in the window's top page. */
 #define UFS_UCD_OFF      0x400u
 #define UFS_SENSE_OFF    0x900u
 #define UFS_DATA_OFF     0x1000u
@@ -96,16 +109,31 @@ static const uint32_t s_cand[] = {
 	UFS_DMA_BASE + 0x1000u,   /* by the vendor SPL's 0x65011800 spot    */
 };
 
-/* Build-time layout guards for the hand-packed uncached window + the parked
- * staging buffer: the candidate arenas, the UTMRD and the (UFS-unused) cached
- * dmabuf must neither overlap nor overrun the proven-backed 64 KiB iRAM region
- * above the image. iobuf is NOT here -- it lives in low .bss (USB DMA cannot
- * reach the high window), bounded by the DA_IRAM_HARD_CEIL linker ASSERT. */
+/* UFS controller's proven-reachable iRAM window (descriptors at the base in
+ * test #2, UTMRD at the top in PR #1): the cached data bounce must stay inside
+ * it, and the stock SPL's descriptor spot (0x65011800) lies just below it. */
+#define UFS_REACH_TOP    (UFS_DMA_BASE + 0xF000u)          /* 0x65021000 */
+
+/* Build-time layout guards for the hand-packed uncached window + the cached
+ * data bounce + the parked staging buffer: the candidate arenas, the UTMRD, the
+ * data bounce and dmabuf must neither overlap nor overrun the proven-backed
+ * 64 KiB iRAM region above the image. iobuf is NOT here -- it lives in low .bss
+ * (USB DMA cannot reach the high window), bounded by DA_IRAM_HARD_CEIL. */
 _Static_assert((UFS_DMA_BASE + 0x1000u) + UFS_DATA_OFF + UFS_DATA_BYTES
 		       <= UFS_UTMRD_ADDR,
 	       "top candidate arena overruns the UTMRD page");
 _Static_assert(UFS_UTMRD_ADDR + 0x1000u <= UFS_DMA_BASE + UFS_DMA_SIZE,
 	       "UTMRD page falls outside the uncached DMA window");
+#if UFS_DATA_CACHED
+_Static_assert(DA_UFS_DATA_ADDR >= UFS_DMA_BASE + UFS_DMA_SIZE,
+	       "cached UFS data bounce must sit above the uncached window");
+_Static_assert((DA_UFS_DATA_ADDR & (64u - 1u)) == 0u,
+	       "cached UFS data bounce must be cache-line aligned");
+_Static_assert(DA_UFS_DATA_ADDR + UFS_DATA_BYTES <= UFS_REACH_TOP,
+	       "cached UFS data bounce outside the proven UFS-reachable window");
+_Static_assert(DA_UFS_DATA_ADDR + UFS_DATA_BYTES <= DA_DMABUF_ADDR,
+	       "cached UFS data bounce overlaps the parked staging buffer");
+#endif
 #ifdef DA_DMABUF_ADDR
 _Static_assert(UFS_DMA_BASE + UFS_DMA_SIZE <= DA_DMABUF_ADDR,
 	       "uncached DMA window overlaps the parked staging buffer");
@@ -116,9 +144,12 @@ _Static_assert(DA_DMABUF_ADDR + DA_EMMC_STAGE <= UFS_DMA_BASE + 0x10000u,
 static ufs_info_t s_info;
 static bool       s_ready;
 
-/* Live pointers into the uncached window. s_utrd/s_ucd/s_data follow the
- * adopted (or currently-probed) base; the UTMRD is fixed. No cache maintenance
- * is ever done on these -- the mapping is Non-Cacheable. */
+/* Live pointers. s_utrd/s_ucd/s_sense follow the adopted (or currently-probed)
+ * base and the UTMRD is fixed -- all in the uncached window, so no cache
+ * maintenance is ever done on them (the mapping is Non-Cacheable). s_data (the
+ * bulk SCSI bounce) is the exception: when UFS_DATA_CACHED it is a fixed CACHED
+ * buffer and scsi_rw10 does explicit cache maintenance around every transfer;
+ * when 0 it is base-relative in the uncached arena like the rest. */
 static volatile ufs_utrd_t  *s_utrd;
 static volatile ufs_ucd_t   *s_ucd;
 static volatile uint8_t     *s_data;
@@ -164,13 +195,17 @@ static uint32_t hi32(const volatile void *p)
 	return (uint32_t)((uint64_t)(uintptr_t)p >> 32);
 }
 
-/* Point the live descriptor pointers at a candidate arena base. */
+/* Point the live descriptor pointers at a candidate arena base. The bulk data
+ * bounce s_data is bound here only in the uncached-arena mode; when
+ * UFS_DATA_CACHED it is a fixed cached buffer set once in ufs_init. */
 static void bind_base(uint32_t base)
 {
 	s_utrd  = (volatile ufs_utrd_t *)(uintptr_t)base;
 	s_ucd   = (volatile ufs_ucd_t  *)(uintptr_t)(base + UFS_UCD_OFF);
 	s_sense = (volatile uint8_t    *)(uintptr_t)(base + UFS_SENSE_OFF);
+#if !UFS_DATA_CACHED
 	s_data  = (volatile uint8_t    *)(uintptr_t)(base + UFS_DATA_OFF);
+#endif
 }
 
 /* ------------------------------------------------------------- UIC / DME */
@@ -236,9 +271,11 @@ static int dme_get(uint32_t attr, uint32_t *val)
  * SCSI data buffer reached through the PRDT; descriptor reads pass data_len=0
  * (their data comes back in the command descriptor's response area).
  *
- * The descriptors and bounce are Non-Cacheable, so there is no clean/invalidate
- * here -- only dsb() barriers to order the descriptor writes before the MMIO
- * doorbell and to order the completion reads after the doorbell clears. */
+ * The descriptors are Non-Cacheable, so there is no clean/invalidate here --
+ * only dsb() barriers to order the descriptor writes before the MMIO doorbell
+ * and the completion reads after the doorbell clears. Any cache maintenance for
+ * a cached `data` buffer is the caller's responsibility (scsi_rw10 brackets the
+ * call), and the dsb() in dcache_*()/here orders it against the doorbell. */
 static int utp_exec(uint32_t dw0, uint16_t rsp_len_dw,
 		    volatile void *data, uint32_t data_len)
 {
@@ -511,11 +548,17 @@ static int scsi_rw10(uint8_t lun, uint32_t lba, uint32_t count,
 		return ERROR;
 	}
 
-	/* Stage write data through the uncached bounce once, before the first
-	 * attempt. REQUEST SENSE on a retry targets the separate sense slot, so
-	 * the staged WRITE payload in s_data survives across retries. */
-	if (is_write)
+	/* Stage write data through the bounce once, before the first attempt.
+	 * REQUEST SENSE on a retry targets the separate sense slot, so the staged
+	 * WRITE payload in s_data survives across retries. When s_data is cached,
+	 * clean it to RAM so the UFS DMA reads committed data (the CPU does not
+	 * touch s_data again in the write loop, so one clean covers every retry). */
+	if (is_write) {
 		memcpy((void *)s_data, buf, bytes);
+#if UFS_DATA_CACHED
+		dcache_clean((void *)s_data, bytes);
+#endif
+	}
 
 	/* A UNIT ATTENTION can also surface on the first data access; drain and
 	 * retry the same way as TUR. */
@@ -532,14 +575,26 @@ static int scsi_rw10(uint8_t lun, uint32_t lba, uint32_t count,
 		be32(&cdb[2], lba);
 		be16(&cdb[7], (uint16_t)count);
 
+#if UFS_DATA_CACHED
+		/* READ: drop any stale/clean lines so the DMA fill is not shadowed and
+		 * no line evicts over it (re-done each retry: a drain re-DMAs). */
+		if (!is_write)
+			dcache_clean_inval((void *)s_data, bytes);
+#endif
 		if (utp_exec(is_write ? UTRD_DW0_WRITE : UTRD_DW0_READ,
 			     RSP_LEN_SCSI_DW, s_data, bytes) != SUCCESS)
 			return ERROR;
 
 		cls = scsi_rsp_class();
 		if (cls == 0) {
-			if (!is_write)
+			if (!is_write) {
+#if UFS_DATA_CACHED
+				/* Invalidate before the CPU reads, so the copy out sees
+				 * the DMA'd RAM, not a stale cached copy. */
+				dcache_inval((void *)s_data, bytes);
+#endif
 				memcpy(buf, (void *)s_data, bytes);
+			}
 			return SUCCESS;
 		}
 		if (cls != 1) {
@@ -707,11 +762,17 @@ int ufs_init(void)
 	memset(&s_info, 0, sizeof(s_info));
 
 	s_utmrd = (volatile ufs_utmrd_t *)(uintptr_t)UFS_UTMRD_ADDR;
+#if UFS_DATA_CACHED
+	/* Fixed CACHED bulk-data bounce (maintenance in scsi_rw10); not bound to a
+	 * candidate base. In the uncached-arena fallback bind_base() sets it. */
+	s_data = (volatile uint8_t *)(uintptr_t)DA_UFS_DATA_ADDR;
+#endif
 	bind_base(s_cand[0]);
 
-	LOG("ufs: init begin base=%08x dma=%08x+%x\n",
+	LOG("ufs: init begin base=%08x dma=%08x+%x data=%08x%s\n",
 	    (uint32_t)UFS_BASE_ADDR, (uint32_t)UFS_DMA_BASE,
-	    (uint32_t)UFS_DMA_SIZE);
+	    (uint32_t)UFS_DMA_SIZE, (uint32_t)(uintptr_t)s_data,
+	    UFS_DATA_CACHED ? " (cached)" : " (uncached)");
 
 	/* SoC M-PHY + clocks + regulators (per-SoC, like usb_phy_init). */
 	ufs_phy_init();
